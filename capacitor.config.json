@@ -1,0 +1,16 @@
+{
+  "appId": "com.alaghalab.browser",
+  "appName": "Alaghalab Browser",
+  "webDir": "dist",
+  "backgroundColor": "#090d16",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#090d16",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}
