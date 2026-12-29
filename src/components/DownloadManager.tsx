@@ -14,7 +14,10 @@ import {
   Plus,
   ExternalLink,
   Eye,
-  Globe
+  Globe,
+  Trash2,
+  AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
 import { DownloadItem, DownloadCategory } from '../types/browser';
 import { apiUrl } from '../utils/apiBase';
@@ -24,6 +27,9 @@ interface DownloadManagerProps {
   downloads: DownloadItem[];
   onTogglePause: (id: string) => void;
   onCancelDownload: (id: string) => void;
+  onDeleteDownload?: (id: string) => void;
+  onDeleteAllVideos?: () => void;
+  onClearCompleted?: (category?: DownloadCategory) => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
   onAddNewDownload: (
@@ -39,6 +45,9 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
   downloads,
   onTogglePause,
   onCancelDownload,
+  onDeleteDownload,
+  onDeleteAllVideos,
+  onClearCompleted,
   onPauseAll,
   onResumeAll,
   onAddNewDownload,
@@ -51,6 +60,30 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
   const [newFileUrl, setNewFileUrl] = useState('');
   const [newFileType, setNewFileType] = useState<'video' | 'image' | 'document'>('video');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<string | null>(null);
+
+  const videoCount = downloads.filter((d) => d.category === 'video').length;
+  const completedCount = downloads.filter((d) => d.status === 'completed').length;
+
+  const handleDelete = (item: DownloadItem) => {
+    if (onDeleteDownload) onDeleteDownload(item.id);
+    else onCancelDownload(item.id);
+    const label = item.category === 'video' ? `تم حذف الفيديو "${item.fileName}"` : `تم حذف "${item.fileName}"`;
+    setToastNotice(label);
+    if (previewItem?.id === item.id) setPreviewItem(null);
+    setTimeout(() => setToastNotice(null), 2500);
+  };
+
+  const handleDeleteAllVideosAction = () => {
+    if (onDeleteAllVideos) {
+      onDeleteAllVideos();
+    } else {
+      downloads.filter((d) => d.category === 'video').forEach((d) => (onDeleteDownload || onCancelDownload)(d.id));
+    }
+    setToastNotice('تم حذف جميع مقاطع الفيديو من قائمة التحميلات');
+    if (previewItem?.category === 'video') setPreviewItem(null);
+    setTimeout(() => setToastNotice(null), 2500);
+  };
 
   // Filter downloads
   const filteredDownloads = downloads.filter((item) => {
@@ -132,12 +165,40 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
           </button>
         </div>
 
-        {/* Aggregate Speed Banner */}
-        <div className="mt-2 flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px]">
-          <span className="text-slate-400">السرعة الكلية:</span>
-          <span className="font-mono text-emerald-400 font-bold">
-            {totalSpeedMBps} MB/s | {activeItems.length} ملفات جارية
-          </span>
+        {/* Toast Notification */}
+        {toastNotice && (
+          <div className="mt-2 p-2 rounded-xl bg-rose-950/80 border border-rose-700/60 text-xs text-rose-200 flex items-center justify-between animate-fadeIn">
+            <span className="flex items-center gap-1.5 font-medium">
+              <Trash2 className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span>{toastNotice}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setToastNotice(null)}
+              className="text-rose-400 hover:text-white p-0.5"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Speed & Auto-download Status Banner */}
+        <div className="mt-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-[11px] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-slate-400">السرعة الكلية:</span>
+            <span className="font-mono text-emerald-400 font-bold">
+              {totalSpeedMBps} MB/s | {activeItems.length} ملفات جارية
+            </span>
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-slate-800/80 text-[10.5px]">
+            <span className="text-slate-300 flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              التحميل التلقائي للفيديو:
+            </span>
+            <span className="font-semibold text-emerald-400 bg-emerald-950/70 px-2 py-0.5 rounded-md border border-emerald-800/60">
+              معطل ✓ (تنزيل يدوي فقط)
+            </span>
+          </div>
         </div>
 
         {/* Search Bar */}
@@ -173,48 +234,67 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
           )}
         </form>
 
-        {/* Category Pills */}
-        <div className="flex items-center gap-1.5 mt-2.5">
-          <button
-            onClick={() => setSelectedCategory('all')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
-              selectedCategory === 'all'
-                ? 'bg-sky-600 text-white'
-                : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            الكل
-          </button>
-          <button
-            onClick={() => setSelectedCategory('video')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-              selectedCategory === 'video'
-                ? 'bg-purple-600 text-white'
-                : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            مقاطع فيديو
-          </button>
-          <button
-            onClick={() => setSelectedCategory('image')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-              selectedCategory === 'image'
-                ? 'bg-emerald-600 text-white'
-                : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            صور
-          </button>
-          <button
-            onClick={() => setSelectedCategory('document')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-              selectedCategory === 'document'
-                ? 'bg-sky-600 text-white'
-                : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            وثائق
-          </button>
+        {/* Category Pills & Batch Actions */}
+        <div className="flex items-center justify-between gap-1.5 mt-2.5 flex-wrap">
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => setSelectedCategory('all')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                selectedCategory === 'all'
+                  ? 'bg-sky-600 text-white'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              الكل
+            </button>
+            <button
+              onClick={() => setSelectedCategory('video')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
+                selectedCategory === 'video'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <span>فيديو</span>
+              {videoCount > 0 && (
+                <span className="text-[10px] bg-purple-950 px-1.5 py-0.2 rounded-full border border-purple-700">
+                  {videoCount}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => setSelectedCategory('image')}
+              className={`px-2 py-1 rounded-lg text-xs font-medium transition ${
+                selectedCategory === 'image'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              صور
+            </button>
+            <button
+              onClick={() => setSelectedCategory('document')}
+              className={`px-2 py-1 rounded-lg text-xs font-medium transition ${
+                selectedCategory === 'document'
+                  ? 'bg-sky-600 text-white'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              وثائق
+            </button>
+          </div>
+
+          {videoCount > 0 && (
+            <button
+              type="button"
+              onClick={handleDeleteAllVideosAction}
+              className="px-2 py-1 bg-rose-950/60 hover:bg-rose-900 border border-rose-800/60 text-rose-300 text-[10.5px] rounded-lg transition flex items-center gap-1 shrink-0"
+              title="حذف جميع مقاطع الفيديو من قائمة التحميلات"
+            >
+              <Trash2 className="w-3 h-3 text-rose-400" />
+              <span>حذف الفيديوهات ({videoCount})</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -328,10 +408,13 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
                           <span>إيقاف مؤقت</span>
                         </button>
                         <button
-                          onClick={() => onCancelDownload(item.id)}
-                          className="px-2 py-1 bg-slate-800/80 hover:bg-rose-950/60 hover:text-rose-400 text-slate-400 text-[11px] rounded-md transition"
+                          type="button"
+                          onClick={() => handleDelete(item)}
+                          className="px-2 py-1 bg-slate-800/80 hover:bg-rose-950/60 hover:text-rose-400 text-slate-400 text-[11px] rounded-md transition flex items-center gap-1"
+                          title="إلغاء وحذف التحميل"
                         >
-                          إلغاء
+                          <Trash2 className="w-3 h-3 text-rose-400" />
+                          <span>إلغاء</span>
                         </button>
                       </>
                     )}
@@ -346,10 +429,13 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
                           <span>استئناف</span>
                         </button>
                         <button
-                          onClick={() => onCancelDownload(item.id)}
-                          className="px-2 py-1 bg-slate-800/80 hover:bg-rose-950/60 hover:text-rose-400 text-slate-400 text-[11px] rounded-md transition"
+                          type="button"
+                          onClick={() => handleDelete(item)}
+                          className="px-2 py-1 bg-slate-800/80 hover:bg-rose-950/60 hover:text-rose-400 text-slate-400 text-[11px] rounded-md transition flex items-center gap-1"
+                          title="حذف هذا الملف"
                         >
-                          إلغاء
+                          <Trash2 className="w-3 h-3 text-rose-400" />
+                          <span>حذف</span>
                         </button>
                       </>
                     )}
@@ -364,10 +450,13 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
                           <span>فتح</span>
                         </button>
                         <button
-                          onClick={() => setPreviewItem(item)}
-                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] rounded-md transition"
+                          type="button"
+                          onClick={() => handleDelete(item)}
+                          className="px-2.5 py-1 bg-rose-950/60 hover:bg-rose-900/80 border border-rose-800/60 text-rose-300 text-[11px] rounded-md transition flex items-center gap-1"
+                          title={item.category === 'video' ? 'حذف هذا الفيديو' : 'حذف هذا الملف'}
                         >
-                          عرض في المجلد
+                          <Trash2 className="w-3 h-3 text-rose-400" />
+                          <span>حذف{item.category === 'video' ? ' الفديو' : ''}</span>
                         </button>
                       </>
                     )}
@@ -392,16 +481,40 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
           <span>مجلد التحميلات</span>
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {completedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (onClearCompleted) onClearCompleted(selectedCategory);
+                else {
+                  downloads
+                    .filter(
+                      (d) =>
+                        d.status === 'completed' &&
+                        (selectedCategory === 'all' || d.category === selectedCategory)
+                    )
+                    .forEach((d) => (onDeleteDownload || onCancelDownload)(d.id));
+                }
+                setToastNotice('تم تنظيف الملفات المكتملة');
+                setTimeout(() => setToastNotice(null), 2000);
+              }}
+              className="px-2 py-1 rounded-md bg-slate-800 hover:bg-rose-950/60 hover:text-rose-300 text-slate-400 transition text-[11px] flex items-center gap-1"
+              title="تنظيف الملفات المكتملة"
+            >
+              <Trash2 className="w-3 h-3 text-rose-400" />
+              <span>تنظيف المكتمل</span>
+            </button>
+          )}
           <button
             onClick={onPauseAll}
-            className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+            className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 transition text-[11px]"
           >
             إيقاف مؤقت للكل
           </button>
           <button
             onClick={onResumeAll}
-            className="px-2.5 py-1 rounded-md bg-sky-900/60 hover:bg-sky-800 text-sky-200 border border-sky-800/50 transition"
+            className="px-2 py-1 rounded-md bg-sky-900/60 hover:bg-sky-800 text-sky-200 border border-sky-800/50 transition text-[11px]"
           >
             استئناف الكل
           </button>
@@ -506,18 +619,29 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
         <div className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-4">
           <div className="bg-[#0f172a] border border-slate-800 rounded-2xl w-full max-w-lg p-5 shadow-2xl text-right space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                 <h3 className="text-sm font-bold text-slate-100 truncate max-w-xs">
                   {previewItem.fileName}
                 </h3>
               </div>
-              <button
-                onClick={() => setPreviewItem(null)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDelete(previewItem)}
+                  className="px-2.5 py-1 bg-rose-950/80 hover:bg-rose-900 border border-rose-800 text-rose-300 text-xs rounded-lg flex items-center gap-1 transition"
+                  title="حذف هذا الملف نهائياً"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                  <span>حذف {previewItem.category === 'video' ? 'الفيديو' : 'الملف'}</span>
+                </button>
+                <button
+                  onClick={() => setPreviewItem(null)}
+                  className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Media Content Preview */}
@@ -583,47 +707,60 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
               )}
             </div>
 
-            <div className="flex items-center justify-between text-xs text-slate-400 gap-2">
+            <div className="flex items-center justify-between text-xs text-slate-400 gap-2 flex-wrap">
               {savedNotice ? (
                 <span className="text-emerald-400 text-[11px]">{savedNotice}</span>
               ) : (
                 <span>تاريخ الإنجاز: {previewItem.dateAdded}</span>
               )}
-              {previewItem.previewUrl ? (
-                <a
-                  href={apiUrl(`/api/media?url=${encodeURIComponent(previewItem.previewUrl)}&download=1&unlock=1`)}
-                  download={previewItem.fileName}
-                  onClick={(e) => {
-                    const androidBridge = (window as unknown as {
-                      AlaghalabAndroid?: { enqueueDownload?: (url: string, name: string, mime: string) => void };
-                    }).AlaghalabAndroid;
-                    const dlUrl = apiUrl(`/api/media?url=${encodeURIComponent(previewItem.previewUrl!)}&download=1&unlock=1`);
-                    if (androidBridge?.enqueueDownload) {
-                      e.preventDefault();
-                      androidBridge.enqueueDownload(dlUrl, previewItem.fileName, '');
-                    }
-                    setSavedNotice(`بدأ تنزيل "${previewItem.fileName}" إلى جهازك.`);
-                    setTimeout(() => setSavedNotice(null), 2000);
-                  }}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-medium transition shrink-0 flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>تنزيل الملف إلى الجهاز</span>
-                </a>
-              ) : (
+
+              <div className="flex items-center gap-2">
                 <button
-                  onClick={() => {
-                    setSavedNotice(`تم تجهيز "${previewItem.fileName}" في مجلد التنزيلات.`);
-                    setTimeout(() => {
-                      setSavedNotice(null);
-                      setPreviewItem(null);
-                    }, 1200);
-                  }}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-medium transition shrink-0"
+                  type="button"
+                  onClick={() => handleDelete(previewItem)}
+                  className="px-3.5 py-2 bg-rose-950/70 hover:bg-rose-900 border border-rose-800/80 text-rose-300 rounded-xl font-medium transition flex items-center gap-1.5 text-xs"
+                  title="حذف هذا الملف نهائياً"
                 >
-                  تنزيل الملف إلى الجهاز
+                  <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                  <span>حذف {previewItem.category === 'video' ? 'الفيديو' : 'الملف'}</span>
                 </button>
-              )}
+
+                {previewItem.previewUrl ? (
+                  <a
+                    href={apiUrl(`/api/media?url=${encodeURIComponent(previewItem.previewUrl)}&download=1&unlock=1`)}
+                    download={previewItem.fileName}
+                    onClick={(e) => {
+                      const androidBridge = (window as unknown as {
+                        AlaghalabAndroid?: { enqueueDownload?: (url: string, name: string, mime: string) => void };
+                      }).AlaghalabAndroid;
+                      const dlUrl = apiUrl(`/api/media?url=${encodeURIComponent(previewItem.previewUrl!)}&download=1&unlock=1`);
+                      if (androidBridge?.enqueueDownload) {
+                        e.preventDefault();
+                        androidBridge.enqueueDownload(dlUrl, previewItem.fileName, '');
+                      }
+                      setSavedNotice(`بدأ تنزيل "${previewItem.fileName}" إلى جهازك.`);
+                      setTimeout(() => setSavedNotice(null), 2000);
+                    }}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-medium transition shrink-0 flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>تنزيل إلى الجهاز</span>
+                  </a>
+                ) : (
+                  <button
+                    onClick={() => {
+                      setSavedNotice(`تم تجهيز "${previewItem.fileName}" في مجلد التنزيلات.`);
+                      setTimeout(() => {
+                        setSavedNotice(null);
+                        setPreviewItem(null);
+                      }, 1200);
+                    }}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-medium transition shrink-0"
+                  >
+                    تنزيل إلى الجهاز
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

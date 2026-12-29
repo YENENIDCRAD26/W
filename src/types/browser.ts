@@ -69,6 +69,8 @@ export interface SerpVideoResult {
   youtubeId?: string;
 }
 
+export type TimeSortFilter = 'all' | 'latest' | 'day' | 'week' | 'month' | 'year';
+
 export interface WebSerpResponse {
   query: string;
   tab: SerpTab;
@@ -82,6 +84,7 @@ export interface WebSerpResponse {
   lang?: 'ar' | 'en';
   dir?: 'rtl' | 'ltr';
   error?: string;
+  timeSort?: TimeSortFilter;
 }
 
 export interface BrowserTab {

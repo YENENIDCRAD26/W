@@ -8,7 +8,8 @@ import {
   Download,
   Smartphone,
   CheckCircle2,
-  X
+  X,
+  Leaf
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
@@ -17,11 +18,13 @@ import { isNativeCapacitorApp } from '../utils/apiBase';
 interface StatusBarProps {
   totalSavedMemoryMB: number;
   gpuEnabled: boolean;
+  dataSaverEnabled?: boolean;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
   totalSavedMemoryMB,
   gpuEnabled,
+  dataSaverEnabled = false,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -46,21 +49,27 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
   return (
     <>
-      <footer className="h-6 sm:h-7 bg-[#090d16] border-t border-slate-800/80 px-2 sm:px-3 flex items-center justify-between gap-2 text-[10px] sm:text-[11px] text-slate-400 select-none font-mono shrink-0 overflow-hidden">
+      <footer className="h-5 sm:h-6 bg-[#090d16] border-t border-slate-800/80 px-2 sm:px-3 flex items-center justify-between gap-2 text-[9.5px] sm:text-[10px] text-slate-400 select-none font-mono shrink-0 overflow-hidden">
         {/* Right side items in RTL */}
-        <div className="flex items-center gap-3 min-w-0 overflow-hidden whitespace-nowrap">
-          <div className="flex items-center gap-1.5 text-slate-300 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
+        <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
+          <div className="flex items-center gap-1 text-slate-300 shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
             <span className="font-sans font-medium text-slate-200 truncate">
               Alaghalab
             </span>
           </div>
 
           <div className="flex items-center gap-1 text-emerald-400 shrink-0">
-            <Lock className="w-3 h-3" />
-            <span className="hidden sm:inline">حالة الويب: </span>
+            <Lock className="w-2.5 h-2.5" />
             <span>HTTPS</span>
           </div>
+
+          {dataSaverEnabled && (
+            <div className="flex items-center gap-1 text-emerald-300 shrink-0 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-700/40">
+              <Leaf className="w-2.5 h-2.5" />
+              <span className="font-sans">توفير البيانات</span>
+            </div>
+          )}
 
           <div className="hidden md:flex items-center gap-1 text-amber-300 shrink-0">
             <Activity className="w-3 h-3" />

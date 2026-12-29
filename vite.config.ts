@@ -56,17 +56,18 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', '**/*.map'],
+          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
+          cleanupOutdatedCaches: true,
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Copies src/assets into dist/ and strips unused chat-attachment screenshots
+      // (public/assets/aistudio/) so production builds & Android APKs stay tiny.
       {
-        name: 'copy-unbundled-src-assets',
+        name: 'optimize-dist-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) {
@@ -78,9 +79,20 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const unusedAttachments = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(unusedAttachments)) {
+            fs.rmSync(unusedAttachments, {recursive: true, force: true});
+          }
         },
       },
     ],
+    build: {
+      minify: true,
+      cssMinify: true,
+      sourcemap: false,
+      reportCompressedSize: false,
+      target: 'es2020',
+    },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {

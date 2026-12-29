@@ -67,7 +67,7 @@ public class MainActivity extends BridgeActivity {
     private volatile int localGatewayPort = 0;
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    public void onCreate(Bundle savedInstanceState) {
         startLocalGateway();
         super.onCreate(savedInstanceState);
 
@@ -208,7 +208,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onResume() {
+    public void onResume() {
         super.onResume();
         if (localGatewayPort <= 0) {
             startLocalGateway();
@@ -225,7 +225,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onNewIntent(Intent intent) {
+    public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
     }

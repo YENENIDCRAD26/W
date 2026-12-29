@@ -5697,6 +5697,43 @@ async function fetchDirectSiteMatch(query: string, lang: 'ar' | 'en' = 'ar'): Pr
   }
 }
 
+function parseRecencyScore(dateStr?: string, snippet?: string): number {
+  const now = Date.now();
+  if (dateStr) {
+    const t = Date.parse(dateStr);
+    if (!isNaN(t) && t > 0) return t;
+  }
+  const text = `${dateStr || ''} ${snippet || ''}`.toLowerCase();
+  const minMatch = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:دقيقة|دقائق)|(\d+)\s*(?:m|min|mins|minute|minutes)\s*ago/);
+  if (minMatch) {
+    const mins = parseInt(minMatch[1] || minMatch[2], 10) || 1;
+    return now - mins * 60 * 1000;
+  }
+  const hourMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:ساعة|ساعات)|(\d+)\s*(?:h|hr|hrs|hour|hours)\s*ago/);
+  if (hourMatch) {
+    const hrs = parseInt(hourMatch[1] || hourMatch[2] || '1', 10);
+    return now - hrs * 3600 * 1000;
+  }
+  const dayMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:يوم|أيام|يومان)|(\d+)\s*(?:d|day|days)\s*ago|yesterday|أمس/);
+  if (dayMatch) {
+    const days = parseInt(dayMatch[1] || dayMatch[2] || '1', 10);
+    return now - days * 86400 * 1000;
+  }
+  const weekMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:أسبوع|أسابيع|أسبوعين)|(\d+)\s*(?:w|wk|wks|week|weeks)\s*ago/);
+  if (weekMatch) {
+    const weeks = parseInt(weekMatch[1] || weekMatch[2] || '1', 10);
+    return now - weeks * 7 * 86400 * 1000;
+  }
+  const monthMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:شهر|أشهر|شهران)|(\d+)\s*(?:mo|month|months)\s*ago/);
+  if (monthMatch) {
+    const months = parseInt(monthMatch[1] || monthMatch[2] || '1', 10);
+    return now - months * 30 * 86400 * 1000;
+  }
+  if (text.includes('2026')) return Date.parse('2026-01-01');
+  if (text.includes('2025')) return Date.parse('2025-01-01');
+  return 0;
+}
+
 function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'): SerpWebItem[] {
   const blocks = html.split(/<li[^>]*class="[^"]*\bb_algo\b/g).slice(1);
   const results: SerpWebItem[] = [];
@@ -5716,6 +5753,10 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
       block.match(/<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>([\s\S]*?)<\/p>/i)?.[1] ||
       block.match(/<p[^>]*>([\s\S]*?)<\/p>/i)?.[1] ||
       '';
+    const dateMatch =
+      snipRaw.match(/<span[^>]*class="[^"]*news_dt[^"]*"[^>]*>([\s\S]*?)<\/span>/i) ||
+      snipRaw.match(/^([A-Za-z]{3}\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{4}|(?:قبل|منذ)\s+[^\s·—]+|\d+\s+(?:days?|hours?|mins?|weeks?)\s+ago)/i);
+    const dateText = dateMatch ? stripHtml(decodeHtmlEntities(dateMatch[1] || '')).trim() : undefined;
     const snippet = stripHtml(decodeHtmlEntities(snipRaw));
     const domain = extractDomain(realUrl);
     results.push({
@@ -5728,6 +5769,7 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
         (lang === 'en'
           ? `Direct live result from ${domain}.`
           : `نتيجة ويب مباشرة من ${domain}.`),
+      date: dateText,
       source: 'web',
     });
     if (results.length >= limit) break;
@@ -5739,7 +5781,8 @@ async function fetchBingWebResults(
   query: string,
   limit = 12,
   lang: 'ar' | 'en' = 'ar',
-  safeSearchOff = true
+  safeSearchOff = true,
+  timeSort = 'all'
 ): Promise<SerpWebItem[]> {
   // Mobile Safari UA + explicit ADLT=OFF cookie returns real organic results where desktop datacenter UAs get b_no
   const primaryMkt = lang === 'en' ? 'en-US' : 'ar-SA';
@@ -5751,8 +5794,19 @@ async function fetchBingWebResults(
     ? 'SRCHHPGUSR=ADLT=OFF&CW=412&CH=915&CC=US; _SS=SID=1'
     : 'SRCHHPGUSR=CW=412&CH=915';
 
+  let timeFilterParam = '';
+  if (timeSort === 'latest' || timeSort === 'day') {
+    timeFilterParam = '&qft=+filterui:age-1d';
+  } else if (timeSort === 'week') {
+    timeFilterParam = '&qft=+filterui:age-1w';
+  } else if (timeSort === 'month') {
+    timeFilterParam = '&qft=+filterui:age-1m';
+  } else if (timeSort === 'year') {
+    timeFilterParam = '&qft=+filterui:age-1y';
+  }
+
   const fetchMarket = async (mkt: string, ccParam: string): Promise<SerpWebItem[]> => {
-    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${mkt.slice(0, 2)}${ccParam}${adlt}`;
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${mkt.slice(0, 2)}${ccParam}${adlt}${timeFilterParam}`;
     const html = await fetchTextWithTimeout(url, 3800, mobileSafariUa, {
       Cookie: cookieHeader,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -6107,14 +6161,18 @@ async function fetchOpenLibraryBooks(query: string, limit = 10): Promise<SerpWeb
   });
 }
 
-// Structured real-time multi-vertical bilingual Web SERP endpoint (/api/web-serp?q=...&tab=...&lang=ar|en|auto&unlock=1&safesearch=off|on)
+// Structured real-time multi-vertical bilingual Web SERP endpoint (/api/web-serp?q=...&tab=...&lang=ar|en|auto&timeSort=...&datasaver=1)
 app.get('/api/web-serp', async (req, res) => {
   const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const rawTab = typeof req.query.tab === 'string' ? req.query.tab.trim() : 'all';
   const rawLang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'auto';
+  const rawTimeSort = typeof req.query.timeSort === 'string' ? req.query.timeSort.trim() : 'all';
+  const allowedTimeSorts = new Set(['all', 'latest', 'day', 'week', 'month', 'year']);
+  const timeSort = allowedTimeSorts.has(rawTimeSort) ? rawTimeSort : 'all';
+  const dataSaver = req.query.datasaver === '1';
   const unlock = true;
   const safeSearchOff = true;
-  const skipAi = req.query.skipAi === '1';
+  const skipAi = req.query.skipAi === '1' || dataSaver;
   const allowedTabs = new Set(['ai', 'all', 'images', 'videos', 'news', 'shorts', 'web', 'books', 'finance']);
   const tab = allowedTabs.has(rawTab) ? rawTab : 'all';
 
@@ -6128,10 +6186,11 @@ app.get('/api/web-serp', async (req, res) => {
   const dir: 'rtl' | 'ltr' = effectiveLang === 'ar' ? 'rtl' : 'ltr';
   const mkt = effectiveLang === 'en' ? 'en-US' : 'ar-SA';
 
-  const serpCacheKey = `${rawQuery.toLowerCase()}::${tab}::${effectiveLang}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}`;
+  const serpCacheKey = `${rawQuery.toLowerCase()}::${tab}::${effectiveLang}::${timeSort}::${dataSaver ? 'ds1' : 'ds0'}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}`;
   const cachedSerp = serpResponseCache.get(serpCacheKey);
   if (cachedSerp) {
     res.setHeader('X-Cache', 'HIT');
+    res.setHeader('Cache-Control', 'public, max-age=120');
     return res.json(cachedSerp);
   }
 
@@ -6140,7 +6199,17 @@ app.get('/api/web-serp', async (req, res) => {
       hour: '2-digit',
       minute: '2-digit',
     });
-    const directGatewayUrl = `https://www.bing.com/search?q=${encodeURIComponent(rawQuery)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`;
+    const bingAgeParam =
+      timeSort === 'latest' || timeSort === 'day'
+        ? '&qft=+filterui:age-1d'
+        : timeSort === 'week'
+        ? '&qft=+filterui:age-1w'
+        : timeSort === 'month'
+        ? '&qft=+filterui:age-1m'
+        : timeSort === 'year'
+        ? '&qft=+filterui:age-1y'
+        : '';
+    const directGatewayUrl = `https://www.bing.com/search?q=${encodeURIComponent(rawQuery)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}${bingAgeParam}`;
 
     const relatedPromise = fetchSuggestQueries(rawQuery, effectiveLang);
     let results: SerpWebItem[] = [];
@@ -6149,36 +6218,36 @@ app.get('/api/web-serp', async (req, res) => {
 
     if (tab === 'images') {
       const [imgData, relVideos] = await Promise.all([
-        fetchBingImagesAndPages(rawQuery, 30, effectiveLang, true),
-        fetchBingVideos(rawQuery, false, 8, effectiveLang, true),
+        fetchBingImagesAndPages(rawQuery, dataSaver ? 16 : 30, effectiveLang, true),
+        dataSaver ? Promise.resolve([]) : fetchBingVideos(rawQuery, false, 8, effectiveLang, true),
       ]);
       images = imgData.images;
       results = imgData.pages;
       videos = relVideos;
     } else if (tab === 'videos' || tab === 'shorts') {
       const [vidData, relImgs] = await Promise.all([
-        fetchBingVideos(rawQuery, tab === 'shorts', 20, effectiveLang, true),
-        fetchBingImagesAndPages(rawQuery, 12, effectiveLang, true),
+        fetchBingVideos(rawQuery, tab === 'shorts', dataSaver ? 12 : 20, effectiveLang, true),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 12, effectiveLang, true),
       ]);
       videos = vidData;
       images = relImgs.images;
       results = relImgs.pages.slice(0, 8);
     } else if (tab === 'news') {
       const [bingNews, googleNews, relImgs] = await Promise.all([
-        fetchBingNewsRss(rawQuery, 10, effectiveLang),
-        fetchGoogleNewsRss(rawQuery, 8, effectiveLang),
-        fetchBingImagesAndPages(rawQuery, 10, effectiveLang, true),
+        fetchBingNewsRss(rawQuery, dataSaver ? 8 : 10, effectiveLang),
+        fetchGoogleNewsRss(rawQuery, dataSaver ? 6 : 8, effectiveLang),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 10, effectiveLang, true),
       ]);
       images = relImgs.images;
       const seen = new Set<string>();
-      for (const item of [...bingNews, ...googleNews]) {
+      for (const item of [...googleNews, ...bingNews]) {
         if (!seen.has(item.url)) {
           seen.add(item.url);
           results.push(item);
         }
       }
     } else if (tab === 'books') {
-      results = await fetchOpenLibraryBooks(rawQuery, 12);
+      results = await fetchOpenLibraryBooks(rawQuery, dataSaver ? 8 : 12);
     } else if (tab === 'finance') {
       const financeQuery =
         effectiveLang === 'en'
@@ -6186,7 +6255,7 @@ app.get('/api/web-serp', async (req, res) => {
           : `${rawQuery} سعر سهم مال أخبار مالية`;
       const [bingNews, imgPages] = await Promise.all([
         fetchBingNewsRss(financeQuery, 8, effectiveLang),
-        fetchBingImagesAndPages(financeQuery, 10, effectiveLang, true),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(financeQuery, 10, effectiveLang, true),
       ]);
       images = imgPages.images;
       const seen = new Set<string>();
@@ -6197,18 +6266,20 @@ app.get('/api/web-serp', async (req, res) => {
         }
       }
     } else {
-      // 'all', 'ai', 'web' — aggregate verified direct official site + multi-market Bing ADLT=OFF + Bing Images/Videos/News + Wikipedia in parallel
-      const [directSite, bingOrganic, wikiDdg, bingImgPages, bingNews, bingVideos] = await Promise.all([
+      // 'all', 'ai', 'web' — aggregate verified direct official site + multi-market Bing + News (prioritized for newest-first) + Wikipedia in parallel
+      const includeNews = tab === 'all' || tab === 'ai' || timeSort !== 'all';
+      const [directSite, bingOrganic, wikiDdg, bingImgPages, bingNews, googleNews, bingVideos] = await Promise.all([
         fetchDirectSiteMatch(rawQuery, effectiveLang),
-        fetchBingWebResults(rawQuery, 14, effectiveLang, true),
+        fetchBingWebResults(rawQuery, dataSaver ? 10 : 14, effectiveLang, true, timeSort),
         fetchLiveWebSources(rawQuery),
-        fetchBingImagesAndPages(rawQuery, 20, effectiveLang, true),
-        tab === 'all' || tab === 'ai' ? fetchBingNewsRss(rawQuery, 6, effectiveLang) : Promise.resolve([]),
-        tab === 'all' || tab === 'web' ? fetchBingVideos(rawQuery, false, 12, effectiveLang, true) : Promise.resolve([]),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 16, effectiveLang, true),
+        includeNews ? fetchBingNewsRss(rawQuery, timeSort !== 'all' ? 8 : 5, effectiveLang) : Promise.resolve([]),
+        timeSort !== 'all' ? fetchGoogleNewsRss(rawQuery, 8, effectiveLang) : Promise.resolve([]),
+        !dataSaver && (tab === 'all' || tab === 'web') ? fetchBingVideos(rawQuery, false, 10, effectiveLang, true) : Promise.resolve([]),
       ]);
 
-      images = bingImgPages.images.slice(0, 16);
-      videos = bingVideos.slice(0, 10);
+      images = bingImgPages.images.slice(0, dataSaver ? 8 : 16);
+      videos = bingVideos.slice(0, dataSaver ? 6 : 10);
 
       const seen = new Set<string>();
       const pushUnique = (item: SerpWebItem) => {
@@ -6217,11 +6288,18 @@ app.get('/api/web-serp', async (req, res) => {
         results.push(item);
       };
 
-      if (directSite) {
+      if (timeSort !== 'all') {
+        for (const gn of googleNews) pushUnique(gn);
+        for (const bn of bingNews) pushUnique(bn);
+      }
+      if (directSite && timeSort === 'all') {
         pushUnique(directSite);
       }
       for (const org of bingOrganic) {
         pushUnique(org);
+      }
+      if (directSite && timeSort !== 'all') {
+        pushUnique(directSite);
       }
       for (const page of bingImgPages.pages) {
         pushUnique(page);
@@ -6240,13 +6318,24 @@ app.get('/api/web-serp', async (req, res) => {
           source: 'wiki',
         });
       }
-      for (const newsItem of bingNews) {
-        pushUnique(newsItem);
+      if (timeSort === 'all') {
+        for (const newsItem of bingNews) {
+          pushUnique(newsItem);
+        }
       }
-      results = results.slice(0, 22);
+      results = results.slice(0, dataSaver ? 14 : 22);
     }
 
-    const relatedSearches = await relatedPromise;
+    // Sort newest-first when a recency filter or news tab is active
+    if (timeSort !== 'all' || tab === 'news') {
+      results.sort((a, b) => {
+        const sa = parseRecencyScore(a.date, a.snippet);
+        const sb = parseRecencyScore(b.date, b.snippet);
+        return sb - sa;
+      });
+    }
+
+    const relatedSearches = dataSaver ? (await relatedPromise).slice(0, 5) : await relatedPromise;
 
     // Build an instant factual bilingual overview directly from the real retrieved live web results
     const buildFastOverview = (): string => {
@@ -6312,6 +6401,8 @@ app.get('/api/web-serp', async (req, res) => {
       if (!aiOverview) {
         aiOverview = buildFastOverview();
       }
+    } else if (dataSaver && (tab === 'all' || tab === 'ai')) {
+      aiOverview = buildFastOverview();
     }
 
     const payload = {
@@ -6326,9 +6417,11 @@ app.get('/api/web-serp', async (req, res) => {
       timestamp,
       lang: effectiveLang,
       dir,
+      timeSort,
     };
-    serpResponseCache.set(serpCacheKey, payload, 120_000);
+    serpResponseCache.set(serpCacheKey, payload, timeSort !== 'all' ? 60_000 : 120_000);
     res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', timeSort !== 'all' ? 'public, max-age=60' : 'public, max-age=180');
     res.json(payload);
   } catch (error: any) {
     const info = getCleanErrorInfo(error);

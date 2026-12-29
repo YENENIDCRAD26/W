@@ -28,6 +28,7 @@ import {
 import {
   BrowserTab,
   DownloadItem,
+  DownloadCategory,
   BrowserProcess,
   ChatMessage,
   ActiveView,
@@ -37,6 +38,8 @@ import {
 
 const SEARCH_HISTORY_KEY = 'alaghalab_search_history_v1';
 const VPN_CONFIG_KEY = 'alaghalab_vpn_config_v1';
+const THEME_KEY = 'alaghalab_theme_v1';
+const DATA_SAVER_KEY = 'alaghalab_data_saver_v1';
 
 const DEFAULT_VPN_CONFIG: VpnTunnelConfig = {
   enabled: true,
@@ -99,6 +102,64 @@ export default function App() {
   // Split View & Reader Mode
   const [isSplitView, setIsSplitView] = useState<boolean>(false);
   const [isReaderMode, setIsReaderMode] = useState<boolean>(false);
+
+  // Global Day / Night Theme (optional switchable Day mode)
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // ignore
+    }
+    return 'dark';
+  });
+
+  // Global Data Saver Mode (reduces images, disables eager media/AI fetches, caches aggressively)
+  const [dataSaverEnabled, setDataSaverEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(DATA_SAVER_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const el = document.documentElement;
+    if (theme === 'light') {
+      el.classList.remove('dark');
+      el.classList.add('light');
+    } else {
+      el.classList.remove('light');
+      el.classList.add('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'light' ? '#f1f5f9' : '#0b1120');
+    }
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+      localStorage.setItem('alaghalab_search_dark_v1', theme);
+      localStorage.setItem('alaghalab_browser_dark_v1', theme === 'dark' ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DATA_SAVER_KEY, dataSaverEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [dataSaverEnabled]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleToggleDataSaver = useCallback(() => {
+    setDataSaverEnabled((prev) => !prev);
+  }, []);
 
   // Modals
   const [showTaskManager, setShowTaskManager] = useState<boolean>(false);
@@ -170,8 +231,28 @@ export default function App() {
   const [gpuEnabled, setGpuEnabled] = useState<boolean>(true);
   const [cpuUsage, setCpuUsage] = useState<number>(4.2);
 
-  // Downloads state
-  const [downloads, setDownloads] = useState<DownloadItem[]>(INITIAL_DOWNLOADS);
+  // Downloads state (persisted in localStorage so deleted videos remain deleted)
+  const DOWNLOADS_KEY = 'alaghalab_downloads_v2';
+  const [downloads, setDownloads] = useState<DownloadItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(DOWNLOADS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return INITIAL_DOWNLOADS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOWNLOADS_KEY, JSON.stringify(downloads));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [downloads]);
 
   // AI Chat state
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>(INITIAL_CHAT);
@@ -609,6 +690,23 @@ export default function App() {
     setDownloads((prev) => prev.filter((d) => d.id !== id));
   };
 
+  const handleDeleteDownload = (id: string) => {
+    setDownloads((prev) => prev.filter((d) => d.id !== id));
+  };
+
+  const handleDeleteAllVideos = () => {
+    setDownloads((prev) => prev.filter((d) => d.category !== 'video'));
+  };
+
+  const handleClearCompleted = (cat?: DownloadCategory) => {
+    setDownloads((prev) =>
+      prev.filter((d) => {
+        if (cat && cat !== 'all' && d.category !== cat) return true;
+        return d.status !== 'completed';
+      })
+    );
+  };
+
   const handlePauseAll = () => {
     setDownloads((prev) =>
       prev.map((d) =>
@@ -806,6 +904,10 @@ export default function App() {
         onGoForward={() => handleTabGoForward(activeTab.id)}
         vpnEnabled={vpnConfig.enabled}
         onOpenVpnModal={() => setShowVpnModal(true)}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        dataSaverEnabled={dataSaverEnabled}
+        onToggleDataSaver={handleToggleDataSaver}
       />
 
       {/* 2. Main Workspace Layout */}
@@ -817,6 +919,9 @@ export default function App() {
               downloads={downloads}
               onTogglePause={handleTogglePause}
               onCancelDownload={handleCancelDownload}
+              onDeleteDownload={handleDeleteDownload}
+              onDeleteAllVideos={handleDeleteAllVideos}
+              onClearCompleted={handleClearCompleted}
               onPauseAll={handlePauseAll}
               onResumeAll={handleResumeAll}
               onAddNewDownload={handleAddNewDownload}
@@ -865,6 +970,9 @@ export default function App() {
               onSaveDownload={handleSaveMediaDownload}
               searchHistory={searchHistory}
               onClearHistory={() => setSearchHistory([])}
+              globalTheme={theme}
+              onToggleGlobalTheme={handleToggleTheme}
+              dataSaverEnabled={dataSaverEnabled}
             />
           ) : currentView === 'downloads' ? (
             <div className="flex-1 flex justify-center overflow-hidden lg:p-4">
@@ -873,6 +981,9 @@ export default function App() {
                   downloads={downloads}
                   onTogglePause={handleTogglePause}
                   onCancelDownload={handleCancelDownload}
+                  onDeleteDownload={handleDeleteDownload}
+                  onDeleteAllVideos={handleDeleteAllVideos}
+                  onClearCompleted={handleClearCompleted}
                   onPauseAll={handlePauseAll}
                   onResumeAll={handleResumeAll}
                   onAddNewDownload={handleAddNewDownload}
@@ -953,8 +1064,8 @@ export default function App() {
         )}
       </div>
 
-      {/* Mobile Bottom Navigation Bar */}
-      <nav className="lg:hidden bg-[#0f172a] border-t border-slate-800/90 px-1.5 py-1 flex items-center justify-around shrink-0 select-none">
+      {/* Mobile Bottom Navigation Bar (compact for maximum viewport height) */}
+      <nav className="lg:hidden bg-[#0f172a] border-t border-slate-800/90 px-1 py-0.5 flex items-center justify-around shrink-0 select-none">
         {mobileNavItems.map((item) => {
           const Icon = item.icon;
           const isActive = currentView === item.id;
@@ -962,14 +1073,14 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => handleSelectView(item.id)}
-              className={`relative flex flex-col items-center gap-0.5 px-2 py-0.5 rounded-lg text-[9.5px] font-medium transition ${
+              className={`relative flex flex-col items-center gap-0 px-2 py-0.5 rounded-lg text-[9px] font-semibold transition ${
                 isActive ? 'text-sky-400 bg-sky-950/50' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
               <span>{item.label}</span>
               {item.id === 'downloads' && activeDownloadsCount > 0 && (
-                <span className="absolute -top-0.5 left-0.5 bg-emerald-500 text-black text-[8.5px] font-bold px-1 rounded-full leading-tight">
+                <span className="absolute -top-0.5 left-0.5 bg-emerald-500 text-black text-[8px] font-bold px-1 rounded-full leading-tight">
                   {activeDownloadsCount}
                 </span>
               )}
@@ -982,6 +1093,7 @@ export default function App() {
       <StatusBar
         totalSavedMemoryMB={totalSavedMemoryMB}
         gpuEnabled={gpuEnabled}
+        dataSaverEnabled={dataSaverEnabled}
       />
 
       {/* 4. Modals */}
@@ -1018,6 +1130,10 @@ export default function App() {
         onClose={() => setShowSettingsModal(false)}
         gpuEnabled={gpuEnabled}
         onToggleGpu={() => setGpuEnabled(!gpuEnabled)}
+        theme={theme}
+        onChangeTheme={setTheme}
+        dataSaverEnabled={dataSaverEnabled}
+        onToggleDataSaver={handleToggleDataSaver}
       />
 
       <VpnTunnelModal

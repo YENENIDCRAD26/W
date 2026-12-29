@@ -314,6 +314,24 @@ function parseGoogleNewsRss(xml: string): SerpWebResult[] {
   return results.slice(0, 20);
 }
 
+function parseNativeRecencyScore(dateStr?: string, snippet?: string): number {
+  const now = Date.now();
+  if (dateStr) {
+    const parsed = Date.parse(dateStr);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  const text = `${dateStr || ''} ${snippet || ''}`.toLowerCase();
+  const m = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:دقيقة|دقائق)|(\d+)\s*(?:m|min|mins|minutes?)\s*ago/);
+  if (m) return now - (parseInt(m[1] || m[2], 10) || 1) * 60_000;
+  const h = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:ساعة|ساعات)|(\d+)\s*(?:h|hr|hrs|hours?)\s*ago/);
+  if (h) return now - parseInt(h[1] || h[2] || '1', 10) * 3_600_000;
+  const d = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:يوم|أيام|يومان)|(\d+)\s*(?:d|days?)\s*ago|yesterday|أمس/);
+  if (d) return now - parseInt(d[1] || d[2] || '1', 10) * 86_400_000;
+  if (text.includes('2026')) return Date.parse('2026-01-01');
+  if (text.includes('2025')) return Date.parse('2025-01-01');
+  return 0;
+}
+
 async function handleNativeWebSerp(
   urlObj: URL,
   gatewayBase: string,
@@ -322,6 +340,8 @@ async function handleNativeWebSerp(
   const query = (urlObj.searchParams.get('q') || '').trim();
   const tab = (urlObj.searchParams.get('tab') || 'all') as SerpTab;
   const langParam = urlObj.searchParams.get('lang') || 'auto';
+  const timeSort = (urlObj.searchParams.get('timeSort') || 'all') as NonNullable<WebSerpResponse['timeSort']>;
+  const dataSaver = urlObj.searchParams.get('datasaver') === '1';
   const safeOff = urlObj.searchParams.get('safesearch') !== 'on';
   const isArabic = langParam === 'ar' || (langParam === 'auto' && ARABIC_RE.test(query));
   const mkt = isArabic ? 'ar-SA' : 'en-US';
@@ -340,6 +360,7 @@ async function handleNativeWebSerp(
       timestamp: new Date().toISOString(),
       lang: isArabic ? 'ar' : 'en',
       dir: isArabic ? 'rtl' : 'ltr',
+      timeSort,
     } satisfies WebSerpResponse);
   }
 
@@ -347,24 +368,46 @@ async function handleNativeWebSerp(
     tab === 'books' ? `${query} book OR كتاب` : tab === 'finance' ? `${query} stock market finance` : query;
   const qEnc = encodeURIComponent(effectiveQuery);
   const adlt = safeOff ? '&adlt=off' : '';
+  const bingAge =
+    timeSort === 'latest' || timeSort === 'day'
+      ? '&qft=+filterui:age-1d'
+      : timeSort === 'week'
+      ? '&qft=+filterui:age-1w'
+      : timeSort === 'month'
+      ? '&qft=+filterui:age-1m'
+      : timeSort === 'year'
+      ? '&qft=+filterui:age-1y'
+      : '';
+  const ddgAge =
+    timeSort === 'latest' || timeSort === 'day'
+      ? '&df=d'
+      : timeSort === 'week'
+      ? '&df=w'
+      : timeSort === 'month'
+      ? '&df=m'
+      : timeSort === 'year'
+      ? '&df=y'
+      : '';
 
   const tasks: Array<Promise<any>> = [
-    rawFetch(gatewayBase, originalFetch, `https://www.bing.com/search?q=${qEnc}&mkt=${mkt}${adlt}`),
-    rawFetch(gatewayBase, originalFetch, `https://html.duckduckgo.com/html/?q=${qEnc}${safeOff ? '&kp=-2' : ''}`),
+    rawFetch(gatewayBase, originalFetch, `https://www.bing.com/search?q=${qEnc}&mkt=${mkt}${adlt}${bingAge}`),
+    rawFetch(gatewayBase, originalFetch, `https://html.duckduckgo.com/html/?q=${qEnc}${safeOff ? '&kp=-2' : ''}${ddgAge}`),
     rawFetch(
       gatewayBase,
       originalFetch,
-      `https://${wikiHost}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=4`
+      `https://${wikiHost}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${dataSaver ? 2 : 4}`
     ),
   ];
 
-  if (tab === 'images' || tab === 'all') {
+  if (!dataSaver && (tab === 'images' || tab === 'all')) {
+    tasks.push(rawFetch(gatewayBase, originalFetch, `https://www.bing.com/images/search?q=${qEnc}${adlt}`));
+  } else if (dataSaver && tab === 'images') {
     tasks.push(rawFetch(gatewayBase, originalFetch, `https://www.bing.com/images/search?q=${qEnc}${adlt}`));
   } else {
     tasks.push(Promise.resolve(null));
   }
 
-  if (tab === 'videos' || tab === 'shorts' || tab === 'all') {
+  if (!dataSaver && (tab === 'videos' || tab === 'shorts' || tab === 'all')) {
     tasks.push(rawFetch(gatewayBase, originalFetch, `https://www.bing.com/videos/search?q=${qEnc}${adlt}`));
     tasks.push(
       rawFetch(
@@ -373,11 +416,14 @@ async function handleNativeWebSerp(
         `https://api.dailymotion.com/videos?search=${encodeURIComponent(query)}&limit=12&fields=id,title,thumbnail_360_url,url,duration,owner.screenname`
       )
     );
+  } else if (dataSaver && (tab === 'videos' || tab === 'shorts')) {
+    tasks.push(rawFetch(gatewayBase, originalFetch, `https://www.bing.com/videos/search?q=${qEnc}${adlt}`));
+    tasks.push(Promise.resolve(null));
   } else {
     tasks.push(Promise.resolve(null), Promise.resolve(null));
   }
 
-  if (tab === 'news') {
+  if (tab === 'news' || timeSort !== 'all') {
     tasks.push(
       rawFetch(
         gatewayBase,
@@ -419,7 +465,17 @@ async function handleNativeWebSerp(
 
   // Fallback to Brave Search if Bing + DDG gave too few results
   if (webResults.length < 3) {
-    const braveRes = await rawFetch(gatewayBase, originalFetch, `https://search.brave.com/search?q=${qEnc}`);
+    const braveTf =
+      timeSort === 'latest' || timeSort === 'day'
+        ? '&tf=pd'
+        : timeSort === 'week'
+        ? '&tf=pw'
+        : timeSort === 'month'
+        ? '&tf=pm'
+        : timeSort === 'year'
+        ? '&tf=py'
+        : '';
+    const braveRes = await rawFetch(gatewayBase, originalFetch, `https://search.brave.com/search?q=${qEnc}${braveTf}`);
     if (braveRes.ok && braveRes.bodyText) {
       parseBraveHtml(braveRes.bodyText).forEach(pushUnique);
     }
@@ -448,7 +504,14 @@ async function handleNativeWebSerp(
     }
   }
 
-  const images: SerpImageResult[] = imgRes?.ok && imgRes.bodyText ? parseBingImagesHtml(imgRes.bodyText) : [];
+  if (timeSort !== 'all' || tab === 'news') {
+    webResults.sort((a, b) => parseNativeRecencyScore(b.date, b.snippet) - parseNativeRecencyScore(a.date, a.snippet));
+  }
+
+  const images: SerpImageResult[] =
+    imgRes?.ok && imgRes.bodyText
+      ? parseBingImagesHtml(imgRes.bodyText).slice(0, dataSaver ? 10 : 28)
+      : [];
   const videos: SerpVideoResult[] = vidRes?.ok && vidRes.bodyText ? parseBingVideosHtml(vidRes.bodyText) : [];
 
   if (dmRes?.ok && dmRes.bodyText) {
@@ -481,15 +544,16 @@ async function handleNativeWebSerp(
   return jsonResponse({
     query,
     tab,
-    results: webResults.slice(0, 30),
+    results: webResults.slice(0, dataSaver ? 14 : 30),
     images,
-    videos: videos.slice(0, 28),
-    relatedSearches: relatedSearches.slice(0, 8),
+    videos: videos.slice(0, dataSaver ? 8 : 28),
+    relatedSearches: relatedSearches.slice(0, dataSaver ? 5 : 8),
     aiOverview,
-    directGatewayUrl: `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}${adlt}`,
+    directGatewayUrl: `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}${adlt}${bingAge}`,
     timestamp: new Date().toISOString(),
     lang: isArabic ? 'ar' : 'en',
     dir: isArabic ? 'rtl' : 'ltr',
+    timeSort,
   } satisfies WebSerpResponse);
 }
 

@@ -1982,27 +1982,27 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
 
         {/* Main Viewport: Pre-Display Site Type Alert OR Real Proxied Website Iframe OR Reader Mode OR Internal Document */}
         {isLiveExternal && !isReaderMode && needsPreViewNotice ? (
-          <div className="flex-1 overflow-y-auto bg-[#0b101d] flex items-center justify-center p-4 sm:p-6">
-            <div className="w-full max-w-lg rounded-2xl bg-[#0f172a] border border-slate-700/80 shadow-2xl p-5 sm:p-6 space-y-4">
-              <div className="flex items-start gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-300 flex items-center justify-center shrink-0">
+          <div className="flex-1 overflow-y-auto bg-[#0b101d] flex items-center justify-center p-2.5 sm:p-4">
+            <div className="w-full max-w-md rounded-xl bg-[#0f172a] border border-slate-700/80 shadow-xl p-3 sm:p-4 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 flex items-center justify-center shrink-0">
                   {siteInfo.category === 'video' ? (
-                    <VideoIcon className="w-5 h-5" />
+                    <VideoIcon className="w-4 h-4" />
                   ) : siteInfo.category === 'media_stock' ? (
-                    <ImageIcon className="w-5 h-5" />
+                    <ImageIcon className="w-4 h-4" />
                   ) : siteInfo.category === 'file' ? (
-                    <FileDown className="w-5 h-5" />
+                    <FileDown className="w-4 h-4" />
                   ) : (
-                    <ShieldAlert className="w-5 h-5" />
+                    <ShieldAlert className="w-4 h-4" />
                   )}
                 </div>
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className="text-xs font-bold text-amber-300">{t.preNoticeTitle}</p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className={`px-2.5 py-1 rounded-lg border text-xs font-bold ${badgeToneCls[siteInfo.badgeTone]}`}>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="text-[11px] font-bold text-amber-300">{t.preNoticeTitle}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`px-2 py-0.5 rounded-md border text-[10.5px] font-bold ${badgeToneCls[siteInfo.badgeTone]}`}>
                       {t.siteTypeLabel} {effectiveUiLang === 'en' ? siteInfo.labelEn : siteInfo.labelAr}
                     </span>
-                    <span className="text-xs font-mono text-sky-300 truncate" dir="ltr">
+                    <span className="text-[10.5px] font-mono text-sky-300 truncate" dir="ltr">
                       {loadingHost}
                     </span>
                   </div>
@@ -2086,27 +2086,27 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
         ) : isLiveExternal && !isReaderMode ? (
           <div className="relative flex-1 w-full min-h-0 bg-slate-950 flex flex-col overflow-hidden">
           {adPickerActive && (
-            <div className="px-2.5 py-1.5 bg-rose-950/95 border-b border-rose-700/80 text-rose-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0 z-20">
-              <div className="flex items-center gap-1.5 font-semibold min-w-0">
-                <Crosshair className="w-3.5 h-3.5 text-rose-400 shrink-0 animate-pulse" />
+            <div className="px-2 py-1 bg-rose-950/95 border-b border-rose-700/80 text-rose-100 text-[10px] flex items-center justify-between gap-2 shrink-0 z-20">
+              <div className="flex items-center gap-1 font-semibold min-w-0">
+                <Crosshair className="w-3 h-3 text-rose-400 shrink-0" />
                 <span className="truncate">
                   {effectiveUiLang === 'en'
-                    ? 'Manual Ad Picker: tap any unwanted ad on the site to blacklist it.'
-                    : 'وضع تحديد الإعلانات اليدوي: انقر أو المس أي إعلان غير مرغوب فيه لحجبه وإدخاله في القائمة السوداء.'}
+                    ? 'Ad Picker: tap any ad to block'
+                    : 'تحديد الإعلانات: المس أي إعلان لحجبه'}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={() => setShowBlacklistModal(true)}
-                  className="px-2 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 text-rose-200 border border-rose-700/60 font-bold text-[10.5px]"
+                  className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-rose-200 border border-rose-700/60 font-bold text-[10px]"
                 >
-                  {effectiveUiLang === 'en' ? `Blacklist (${adBlacklist.length})` : `القائمة السوداء (${adBlacklist.length})`}
+                  {effectiveUiLang === 'en' ? `List (${adBlacklist.length})` : `القائمة (${adBlacklist.length})`}
                 </button>
                 <button
                   type="button"
                   onClick={() => setAdPickerActive(false)}
-                  className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10.5px]"
+                  className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px]"
                 >
                   {effectiveUiLang === 'en' ? 'Cancel' : 'إلغاء'}
                 </button>
@@ -2115,19 +2115,19 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           )}
           <div className="relative flex-1 w-full min-h-0 flex justify-center overflow-hidden">
             {adBlockedToast && (
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-full bg-rose-950/95 border border-rose-500/70 text-rose-100 text-[11px] font-bold shadow-2xl flex items-center gap-1.5 pointer-events-none">
-                <Ban className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                <span className="truncate max-w-[240px]">تم الحظر في القائمة السوداء: {adBlockedToast}</span>
+              <div className="absolute top-2 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full bg-rose-950/95 border border-rose-500/70 text-rose-100 text-[10px] font-bold shadow-lg flex items-center gap-1 pointer-events-none">
+                <Ban className="w-3 h-3 text-rose-400 shrink-0" />
+                <span className="truncate max-w-[180px]">تم الحظر: {adBlockedToast}</span>
               </div>
             )}
             {isFrameLoading && (
               <>
-                <div className="absolute inset-x-0 top-0 z-20 h-1 bg-slate-800 overflow-hidden">
+                <div className="absolute inset-x-0 top-0 z-20 h-0.5 bg-slate-800 overflow-hidden">
                   <div className="h-full w-2/5 bg-sky-500 animate-pulse" />
                 </div>
-                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-slate-100 text-[11px] shadow-lg flex items-center gap-2 pointer-events-none">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
-                  <span dir="auto">
+                <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-slate-100 text-[10px] shadow flex items-center gap-1.5 pointer-events-none">
+                  <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
+                  <span dir="auto" className="truncate max-w-[180px]">
                     {t.loadingPrefix}{' '}
                     <span className="font-mono text-sky-300" dir="ltr">
                       {loadingHost}
@@ -2138,12 +2138,12 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             )}
 
             {isFrameLoading && isSlowLoad && (
-              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 max-w-md w-[92%] p-3 rounded-2xl bg-slate-900/95 border border-amber-500/40 shadow-2xl text-xs text-slate-100 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>{t.slowNotice}</span>
+              <div className="absolute bottom-2 left-1/2 -translate-x-1/2 z-20 max-w-sm w-[90%] px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-amber-500/40 shadow-lg text-[10.5px] text-slate-100 flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="truncate">{t.slowNotice}</span>
                 </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={() => {

@@ -80,10 +80,13 @@ jobs:
         env:
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: |
+          rm -rf dist/assets/aistudio
           rm -rf android
           npx cap add android
           node scripts/configure-android.mjs
           npx cap sync android
+          rm -rf android/app/src/main/assets/public/assets/aistudio
+          node -e "const fs=require('fs'); const p='android/app/src/main/assets/public'; console.log('Web assets size:', fs.existsSync(p)?'ready':'missing');"
 
       - name: Build Android Release APK & AAB (assembleRelease + bundleRelease)
         run: |

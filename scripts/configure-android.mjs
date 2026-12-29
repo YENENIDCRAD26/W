@@ -133,4 +133,105 @@ if (Number.isInteger(runNumber) && runNumber > 0 && fs.existsSync(appBuildGradle
   console.log(`Updated app/build.gradle versionCode=${runNumber}, versionName="1.0.${runNumber}".`);
 }
 
+// 7. Aggressive APK size optimization (keeps all permissions, WebView, Capacitor & native gateway intact)
+const proguardPath = path.join(androidDir, 'app', 'proguard-rules.pro');
+const proguardRules = `# Alaghalab Browser - R8 / ProGuard keep rules (minimal APK without breaking features)
+-keep class com.alaghalab.browser.** { *; }
+-keep class com.getcapacitor.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+    @com.getcapacitor.PluginMethod <methods>;
+}
+-keepattributes *Annotation*,JavascriptInterface,Signature,InnerClasses,EnclosingMethod
+-keep class org.apache.cordova.** { *; }
+-dontwarn com.getcapacitor.**
+-dontwarn org.apache.cordova.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-optimizationpasses 5
+-allowaccessmodification
+`;
+fs.writeFileSync(proguardPath, proguardRules, 'utf8');
+console.log('Wrote android/app/proguard-rules.pro');
+
+if (fs.existsSync(appBuildGradlePath)) {
+  let buildGradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+
+  // Enable resource shrinking, R8 code minification, and PNG crunching in release builds
+  if (/buildTypes\s*\{[\s\S]*?release\s*\{/.test(buildGradle)) {
+    buildGradle = buildGradle.replace(
+      /(release\s*\{)([\s\S]*?)(\})/,
+      (match, open, body, close) => {
+        let updated = body;
+        if (/minifyEnabled\s+false/.test(updated)) {
+          updated = updated.replace(/minifyEnabled\s+false/, 'minifyEnabled true');
+        } else if (!/minifyEnabled\s+true/.test(updated)) {
+          updated = `\n            minifyEnabled true${updated}`;
+        }
+        if (!/shrinkResources\s+true/.test(updated)) {
+          updated = `\n            shrinkResources true${updated}`;
+        }
+        if (!/crunchPngs\s+true/.test(updated)) {
+          updated = `\n            crunchPngs true${updated}`;
+        }
+        if (!/proguard-android-optimize\.txt/.test(updated)) {
+          updated = updated.replace(
+            /proguard-android\.txt/g,
+            'proguard-android-optimize.txt'
+          );
+        }
+        return `${open}${updated}${close}`;
+      }
+    );
+  }
+
+  // Keep only Arabic & English AndroidX string resources (drops ~80 unused locales)
+  if (!/resConfigs\s/.test(buildGradle) && /defaultConfig\s*\{/.test(buildGradle)) {
+    buildGradle = buildGradle.replace(
+      /(defaultConfig\s*\{)/,
+      `$1\n        resConfigs "ar", "en"`
+    );
+  }
+
+  // Compress native libraries (if any) and drop redundant metadata files
+  if (!/packagingOptions\s*\{|packaging\s*\{/.test(buildGradle) && /android\s*\{/.test(buildGradle)) {
+    buildGradle = buildGradle.replace(
+      /(android\s*\{)/,
+      `$1
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                'META-INF/*.kotlin_module',
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*',
+                'META-INF/ASL2.0',
+                'META-INF/*.version',
+                'kotlin/**',
+                'DebugProbesKt.bin',
+                '**/*.properties'
+            ]
+        }
+    }`
+    );
+  }
+
+  fs.writeFileSync(appBuildGradlePath, buildGradle, 'utf8');
+  console.log('Enabled R8 minification, shrinkResources, crunchPngs, resConfigs(ar,en), and packaging excludes.');
+}
+
+// Remove any unused AI Studio screenshot assets accidentally copied into Android assets
+for (const dir of [
+  path.join(rootDir, 'dist', 'assets', 'aistudio'),
+  path.join(mainDir, 'assets', 'public', 'assets', 'aistudio'),
+]) {
+  if (fs.existsSync(dir)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    console.log(`Removed unused bundled assets: ${path.relative(rootDir, dir)}`);
+  }
+}
+
 console.log('Android project configuration completed successfully.');

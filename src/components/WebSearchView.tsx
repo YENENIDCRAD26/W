@@ -45,6 +45,7 @@ import {
   SerpImageResult,
   SerpVideoResult,
   WebSerpResponse,
+  TimeSortFilter,
 } from '../types/browser';
 import { classifySiteUrl } from '../utils/siteClassifier';
 import { apiUrl } from '../utils/apiBase';
@@ -62,6 +63,9 @@ interface WebSearchViewProps {
   onSaveDownload?: (url: string, fileName: string, category: 'video' | 'image' | 'document') => void;
   searchHistory: string[];
   onClearHistory: () => void;
+  globalTheme?: 'dark' | 'light';
+  onToggleGlobalTheme?: () => void;
+  dataSaverEnabled?: boolean;
 }
 
 type SearchLangMode = 'auto' | 'ar' | 'en';
@@ -93,9 +97,56 @@ const SERP_TABS_LABELS: Record<'ar' | 'en', Array<{ id: SerpTab; label: string }
   ],
 };
 
-function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
+function getDirectEngines(
+  lang: 'ar' | 'en',
+  safeSearchOff: boolean,
+  timeSort: TimeSortFilter = 'all'
+) {
   const mkt = lang === 'en' ? 'en-US' : 'ar-SA';
   const wikiHost = lang === 'en' ? 'en.wikipedia.org' : 'ar.wikipedia.org';
+  const googleTime =
+    timeSort === 'latest'
+      ? '&tbs=sbd:1'
+      : timeSort === 'day'
+      ? '&tbs=qdr:d'
+      : timeSort === 'week'
+      ? '&tbs=qdr:w'
+      : timeSort === 'month'
+      ? '&tbs=qdr:m'
+      : timeSort === 'year'
+      ? '&tbs=qdr:y'
+      : '';
+  const bingTime =
+    timeSort === 'latest' || timeSort === 'day'
+      ? '&qft=+filterui:age-1d'
+      : timeSort === 'week'
+      ? '&qft=+filterui:age-1w'
+      : timeSort === 'month'
+      ? '&qft=+filterui:age-1m'
+      : timeSort === 'year'
+      ? '&qft=+filterui:age-1y'
+      : '';
+  const ddgTime =
+    timeSort === 'latest' || timeSort === 'day'
+      ? '&df=d'
+      : timeSort === 'week'
+      ? '&df=w'
+      : timeSort === 'month'
+      ? '&df=m'
+      : timeSort === 'year'
+      ? '&df=y'
+      : '';
+  const yandexTime = timeSort !== 'all' ? '&sort=date' : '';
+  const braveTime =
+    timeSort === 'latest' || timeSort === 'day'
+      ? '&tf=pd'
+      : timeSort === 'week'
+      ? '&tf=pw'
+      : timeSort === 'month'
+      ? '&tf=pm'
+      : timeSort === 'year'
+      ? '&tf=py'
+      : '';
   return [
     {
       id: 'bing',
@@ -103,7 +154,7 @@ function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`
+          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}${bingTime}`
           : `https://www.bing.com/?mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`,
     },
     {
@@ -112,7 +163,7 @@ function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://yandex.com/search/?text=${encodeURIComponent(q)}${safeSearchOff ? '&fyandex=0' : ''}`
+          ? `https://yandex.com/search/?text=${encodeURIComponent(q)}${safeSearchOff ? '&fyandex=0' : ''}${yandexTime}`
           : `https://yandex.com${safeSearchOff ? '/?fyandex=0' : ''}`,
     },
     {
@@ -128,7 +179,7 @@ function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}${safeSearchOff ? '&safe=off' : ''}`
+          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}${safeSearchOff ? '&safe=off' : ''}${googleTime}`
           : `https://www.google.com/?hl=${lang}${safeSearchOff ? '&safe=off' : ''}`,
     },
     {
@@ -137,7 +188,7 @@ function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}${safeSearchOff ? '&kp=-2' : ''}`
+          ? `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}${safeSearchOff ? '&kp=-2' : ''}${ddgTime}`
           : `https://duckduckgo.com${safeSearchOff ? '/?kp=-2' : ''}`,
     },
     {
@@ -146,7 +197,7 @@ function getDirectEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://search.brave.com/search?q=${encodeURIComponent(q)}`
+          ? `https://search.brave.com/search?q=${encodeURIComponent(q)}${braveTime}`
           : 'https://search.brave.com',
     },
     {
@@ -583,6 +634,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   onSaveDownload,
   searchHistory,
   onClearHistory,
+  globalTheme,
+  onToggleGlobalTheme,
+  dataSaverEnabled = false,
 }) => {
   const [langMode, setLangMode] = useState<SearchLangMode>(() => {
     try {
@@ -595,6 +649,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   });
   const [manualUnlocked, setManualUnlocked] = useState<boolean>(true);
   const [safeSearchOff, setSafeSearchOff] = useState<boolean>(true);
+  const [timeSort, setTimeSort] = useState<TimeSortFilter>('latest');
   const [networkIps, setNetworkIps] = useState<{ ipv4: string | null; ipv6: string | null }>({
     ipv4: null,
     ipv6: null,
@@ -615,13 +670,14 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [isLoadingSerp, setIsLoadingSerp] = useState(false);
   const [serpError, setSerpError] = useState<string | null>(null);
   const [overviewExpanded, setOverviewExpanded] = useState(false);
-  const [isLightTheme, setIsLightTheme] = useState<boolean>(() => {
+  const [localLightTheme, setLocalLightTheme] = useState<boolean>(() => {
     try {
       return localStorage.getItem('alaghalab_search_dark_v1') === 'light';
     } catch {
       return false;
     }
   });
+  const isLightTheme = globalTheme ? globalTheme === 'light' : localLightTheme;
   const [imageZoomed, setImageZoomed] = useState<boolean>(false);
   const [showGatewayBar, setShowGatewayBar] = useState(false);
   const [openMenuUrl, setOpenMenuUrl] = useState<string | null>(null);
@@ -637,7 +693,11 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
 
   const handleToggleSearchTheme = () => {
-    setIsLightTheme((prev) => {
+    if (onToggleGlobalTheme) {
+      onToggleGlobalTheme();
+      return;
+    }
+    setLocalLightTheme((prev) => {
       const next = !prev;
       try {
         localStorage.setItem('alaghalab_search_dark_v1', next ? 'light' : 'dark');
@@ -728,7 +788,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       force = false,
       langOverride?: SearchLangMode,
       unlockOverride?: boolean,
-      safeSearchOffOverride?: boolean
+      safeSearchOffOverride?: boolean,
+      timeSortOverride?: TimeSortFilter
     ) => {
       const clean = query.trim();
       if (!clean) return;
@@ -736,7 +797,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       const effectiveUnlock = typeof unlockOverride === 'boolean' ? unlockOverride : manualUnlocked;
       const effectiveSafeOff =
         typeof safeSearchOffOverride === 'boolean' ? safeSearchOffOverride : safeSearchOff;
-      const cacheKey = `${clean.toLowerCase()}::${tab}::${effectiveMode}::${effectiveUnlock ? 'u' : 's'}::${
+      const effectiveTimeSort = timeSortOverride || timeSort;
+      const dsTag = dataSaverEnabled ? 'ds1' : 'ds0';
+      const cacheKey = `${clean.toLowerCase()}::${tab}::${effectiveMode}::${effectiveTimeSort}::${dsTag}::${effectiveUnlock ? 'u' : 's'}::${
         effectiveSafeOff ? 'ss0' : 'ss1'
       }`;
       if (!force && serpCache[cacheKey]) {
@@ -756,7 +819,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         const res = await fetch(
           `/api/web-serp?q=${encodeURIComponent(clean)}&tab=${encodeURIComponent(tab)}&lang=${encodeURIComponent(
             effectiveMode
-          )}${effectiveUnlock ? '&unlock=1' : ''}&safesearch=${effectiveSafeOff ? 'off' : 'on'}`,
+          )}&timeSort=${encodeURIComponent(effectiveTimeSort)}&datasaver=${dataSaverEnabled ? '1' : '0'}${
+            effectiveUnlock ? '&unlock=1' : ''
+          }&safesearch=${effectiveSafeOff ? 'off' : 'on'}`,
           { signal: controller.signal }
         );
         const data = await res.json();
@@ -779,7 +844,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         }
       }
     },
-    [serpCache, langMode, manualUnlocked, safeSearchOff]
+    [serpCache, langMode, manualUnlocked, safeSearchOff, timeSort, dataSaverEnabled]
   );
 
   // Sync incoming initialQuery from App / SearchOverlay / BrowserChrome and fetch on remount if needed
@@ -787,15 +852,16 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     const incoming = (initialQuery || activeResult?.query || '').trim();
     if (!incoming) return;
     const ssTag = safeSearchOff ? 'ss0' : 'ss1';
+    const dsTag = dataSaverEnabled ? 'ds1' : 'ds0';
     if (incoming !== committedQuery) {
       setQueryInput(incoming);
       setCommittedQuery(incoming);
       setActiveTab('all');
       setOverviewExpanded(false);
-      attemptedKeyRef.current = `${incoming.toLowerCase()}::all::${langMode}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
+      attemptedKeyRef.current = `${incoming.toLowerCase()}::all::${langMode}::${timeSort}::${dsTag}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
       fetchSerpData(incoming, 'all');
     } else {
-      const key = `${incoming.toLowerCase()}::${activeTab}::${langMode}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
+      const key = `${incoming.toLowerCase()}::${activeTab}::${langMode}::${timeSort}::${dsTag}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
       if (!serpCache[key] && attemptedKeyRef.current !== key) {
         attemptedKeyRef.current = key;
         fetchSerpData(incoming, activeTab);
@@ -809,6 +875,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     langMode,
     manualUnlocked,
     safeSearchOff,
+    timeSort,
+    dataSaverEnabled,
     serpCache,
     fetchSerpData,
   ]);
@@ -854,11 +922,23 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     }
   };
 
+  const handleChangeTimeSort = (next: TimeSortFilter) => {
+    setTimeSort(next);
+    if (committedQuery) {
+      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, safeSearchOff, next);
+    }
+  };
+
   const unlockFlag = manualUnlocked ? 'u' : 's';
   const safeFlag = safeSearchOff ? 'ss0' : 'ss1';
-  const cacheKey = committedQuery ? `${committedQuery.toLowerCase()}::${activeTab}::${langMode}::${unlockFlag}::${safeFlag}` : '';
+  const dsFlag = dataSaverEnabled ? 'ds1' : 'ds0';
+  const cacheKey = committedQuery
+    ? `${committedQuery.toLowerCase()}::${activeTab}::${langMode}::${timeSort}::${dsFlag}::${unlockFlag}::${safeFlag}`
+    : '';
   const currentSerp: WebSerpResponse | undefined = cacheKey ? serpCache[cacheKey] : undefined;
-  const fallbackAllKey = committedQuery ? `${committedQuery.toLowerCase()}::all::${langMode}::${unlockFlag}::${safeFlag}` : '';
+  const fallbackAllKey = committedQuery
+    ? `${committedQuery.toLowerCase()}::all::${langMode}::${timeSort}::${dsFlag}::${unlockFlag}::${safeFlag}`
+    : '';
   const cachedAll = fallbackAllKey ? serpCache[fallbackAllKey] : undefined;
 
   const effectiveLang: 'ar' | 'en' =
@@ -876,7 +956,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const alignCls = isRtl ? 'text-right' : 'text-left';
   const t = UI_TEXT[effectiveLang];
   const tabsList = SERP_TABS_LABELS[effectiveLang];
-  const directEngines = getDirectEngines(effectiveLang, safeSearchOff);
+  const directEngines = getDirectEngines(effectiveLang, safeSearchOff, timeSort);
   const quickTopics = QUICK_TOPICS_BY_LANG[effectiveLang];
 
   const handleCopyLink = async (url: string) => {
@@ -1667,9 +1747,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             </div>
           )}
 
-          {/* Scrollable Category Tabs (matches screenshot exact order) */}
+          {/* Compact Scrollable Category Tabs + Newest-First Time Filter */}
           <nav
-            className="flex items-center gap-5 overflow-x-auto no-scrollbar pt-0.5"
+            className="flex items-center gap-3 overflow-x-auto no-scrollbar pt-0"
             aria-label={t.tabsAria}
           >
             {tabsList.map((tab) => {
@@ -1679,7 +1759,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => handleSelectTab(tab.id)}
-                  className={`relative pb-2.5 pt-1 text-[13.5px] whitespace-nowrap transition shrink-0 ${
+                  className={`relative pb-1.5 pt-0.5 text-[12.5px] whitespace-nowrap transition shrink-0 ${
                     isActive
                       ? isLightTheme
                         ? 'font-bold text-[#1f1f1f]'
@@ -1692,11 +1772,42 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   {tab.label}
                   {isActive && (
                     <span
-                      className={`absolute inset-x-0 bottom-0 h-[3px] rounded-t-full ${
+                      className={`absolute inset-x-0 bottom-0 h-[2.5px] rounded-t-full ${
                         isLightTheme ? 'bg-[#1f1f1f]' : 'bg-sky-400'
                       }`}
                     />
                   )}
+                </button>
+              );
+            })}
+
+            <span className="h-3.5 w-px bg-slate-500/30 shrink-0" aria-hidden="true" />
+
+            {/* Newest-First (الأحدث أولاً) quick sort chips */}
+            {(
+              [
+                { id: 'latest', ar: 'الأحدث أولاً', en: 'Newest' },
+                { id: 'day', ar: '24 ساعة', en: '24h' },
+                { id: 'week', ar: 'أسبوع', en: 'Week' },
+                { id: 'month', ar: 'شهر', en: 'Month' },
+                { id: 'all', ar: 'الكل', en: 'Any' },
+              ] as Array<{ id: TimeSortFilter; ar: string; en: string }>
+            ).map((opt) => {
+              const active = timeSort === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleChangeTimeSort(opt.id)}
+                  className={`px-2 py-0.5 mb-1 rounded-full border text-[10.5px] font-bold whitespace-nowrap transition shrink-0 ${
+                    active
+                      ? 'bg-sky-600 border-sky-500 text-white shadow-sm'
+                      : isLightTheme
+                      ? 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {effectiveLang === 'en' ? opt.en : opt.ar}
                 </button>
               );
             })}
@@ -1864,30 +1975,32 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             </div>
           )}
 
-          {/* Error Banner */}
+          {/* Compact Error Banner */}
           {!loading && serpError && (
-            <div className="m-4 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/40 text-rose-600 flex items-start gap-3 text-sm">
-              <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-              <div className="space-y-2">
-                <p className="font-bold">{t.errorTitle}</p>
-                <p className="text-xs opacity-90">{serpError}</p>
-                {onOpenUrlDirect && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenUrlDirect(
-                        `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${
-                          effectiveLang === 'en' ? 'en-US' : 'ar-SA'
-                        }${safeSearchOff ? '&adlt=off' : ''}`,
-                        `Bing: ${committedQuery}`
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-full bg-[#1a73e8] text-white text-xs font-semibold"
-                  >
-                    {t.openBingBtn}
-                  </button>
-                )}
+            <div className="m-2.5 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/40 text-rose-500 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-bold truncate">{t.errorTitle}</p>
+                  <p className="text-[11px] opacity-85 truncate">{serpError}</p>
+                </div>
               </div>
+              {onOpenUrlDirect && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenUrlDirect(
+                      `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${
+                        effectiveLang === 'en' ? 'en-US' : 'ar-SA'
+                      }${safeSearchOff ? '&adlt=off' : ''}`,
+                      `Bing: ${committedQuery}`
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-full bg-[#1a73e8] text-white text-[11px] font-semibold shrink-0 whitespace-nowrap"
+                >
+                  {effectiveLang === 'en' ? 'Open Bing' : 'فتح عبر Bing'}
+                </button>
+              )}
             </div>
           )}
 

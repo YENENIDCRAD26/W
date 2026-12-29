@@ -74,35 +74,6 @@ export const INITIAL_PROCESSES: BrowserProcess[] = [
 
 export const INITIAL_DOWNLOADS: DownloadItem[] = [
   {
-    id: 'dl-1',
-    fileName: 'محاضرة_الذكاء_الاصطناعي_المتقدم.mp4',
-    category: 'video',
-    totalBytes: 1181116006, // 1.1 GB
-    downloadedBytes: 874025844, // ~812 MB
-    speedBytesPerSec: 15204352, // 14.5 MB/s
-    status: 'downloading',
-    progress: 74,
-    mimeType: 'video/mp4',
-    fileSizeText: '812 MB / 1.1 GB',
-    dateAdded: 'اليوم، 11:20 ص',
-    timeRemainingSeconds: 21,
-    previewUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-  },
-  {
-    id: 'dl-2',
-    fileName: 'حزمة_رسوميات_WebGPU_والتصيير.zip',
-    category: 'document',
-    totalBytes: 419430400, // 400 MB
-    downloadedBytes: 201326592, // 192 MB
-    speedBytesPerSec: 5452595, // 5.2 MB/s
-    status: 'resumed',
-    progress: 48,
-    mimeType: 'application/zip',
-    fileSizeText: '192 MB / 400 MB',
-    dateAdded: 'اليوم، 11:15 ص',
-    timeRemainingSeconds: 40,
-  },
-  {
     id: 'dl-3',
     fileName: 'تقرير_بنية_المتصفح_الحديث.pdf',
     category: 'document',

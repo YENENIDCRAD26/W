@@ -16,6 +16,9 @@ import {
   RotateCcw,
   Loader2,
   AlertCircle,
+  Video,
+  Sun,
+  Leaf,
 } from 'lucide-react';
 import {
   apiUrl,
@@ -31,6 +34,10 @@ interface SettingsModalProps {
   onClose: () => void;
   gpuEnabled: boolean;
   onToggleGpu: () => void;
+  theme?: 'dark' | 'light';
+  onChangeTheme?: (next: 'dark' | 'light') => void;
+  dataSaverEnabled?: boolean;
+  onToggleDataSaver?: () => void;
 }
 
 const SETTINGS_STORAGE_KEY = 'alaghalab_settings_v1';
@@ -70,6 +77,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   gpuEnabled,
   onToggleGpu,
+  theme = 'dark',
+  onChangeTheme,
+  dataSaverEnabled = false,
+  onToggleDataSaver,
 }) => {
   const [httpsOnly, setHttpsOnly] = useState(true);
   const [dohEnabled, setDohEnabled] = useState(true);
@@ -77,6 +88,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tabSleepingAuto, setTabSleepingAuto] = useState(true);
   const [darkBrowsing, setDarkBrowsing] = useState(true);
   const [safeSearchOff, setSafeSearchOff] = useState(true);
+  const [autoDownloadVideos, setAutoDownloadVideos] = useState(false);
   const [apiBaseInput, setApiBaseInput] = useState('');
   const [healthTesting, setHealthTesting] = useState(false);
   const [healthStatus, setHealthStatus] = useState<'idle' | 'ok' | 'err'>('idle');
@@ -95,12 +107,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setApiBaseInput(getCustomApiBaseUrl());
     setHealthStatus('idle');
     try {
-      setDarkBrowsing(localStorage.getItem('alaghalab_browser_dark_v1') !== '0');
+      setDarkBrowsing(theme === 'dark');
       setSafeSearchOff(localStorage.getItem('alaghalab_safesearch_off_v1') !== '0');
+      setAutoDownloadVideos(localStorage.getItem('alaghalab_auto_download_videos_v1') === '1');
     } catch {
       // ignore
     }
-  }, [isOpen]);
+  }, [isOpen, theme]);
 
   if (!isOpen) return null;
 
@@ -134,6 +147,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       localStorage.setItem('alaghalab_browser_dark_v1', darkBrowsing ? '1' : '0');
       localStorage.setItem('alaghalab_search_dark_v1', darkBrowsing ? 'dark' : 'light');
       localStorage.setItem('alaghalab_safesearch_off_v1', safeSearchOff ? '1' : '0');
+      localStorage.setItem('alaghalab_auto_download_videos_v1', autoDownloadVideos ? '1' : '0');
+      if (onChangeTheme) {
+        onChangeTheme(darkBrowsing ? 'dark' : 'light');
+      }
       if (isNativeAndroid || apiBaseInput.trim()) {
         setCustomApiBaseUrl(apiBaseInput);
       }
@@ -277,26 +294,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Dark Browsing Mode */}
-          <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
-            <div className="flex items-center gap-2.5">
-              <Moon className="w-4 h-4 text-sky-400 shrink-0" />
+          {/* Day / Night Mode Selector */}
+          <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+            <div className="flex items-center gap-2">
+              {darkBrowsing ? (
+                <Moon className="w-4 h-4 text-sky-400 shrink-0" />
+              ) : (
+                <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+              )}
               <div>
                 <span className="font-semibold text-slate-200 block">
-                  التصفح في الوضع المظلم (بدون تمويه الوسائط)
+                  مظهر التطبيق (ليلي / نهاري)
                 </span>
-                <span className="text-[11px] text-slate-400">
-                  تطبيق السمة الداكنة مع إبقاء الصور ومقاطع الفيديو واضحة تماماً
+                <span className="text-[10.5px] text-slate-400">
+                  تبديل فوري واختياري بين الوضع المظلم والوضع النهاري الواضح
                 </span>
               </div>
             </div>
-            <input
-              type="checkbox"
-              checked={darkBrowsing}
-              onChange={(e) => setDarkBrowsing(e.target.checked)}
-              className="w-4 h-4 accent-sky-500 cursor-pointer shrink-0"
-            />
-          </label>
+            <div className="flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setDarkBrowsing(true);
+                  onChangeTheme?.('dark');
+                }}
+                className={`px-2 py-1 rounded-md text-[10.5px] font-bold flex items-center gap-1 transition ${
+                  darkBrowsing ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Moon className="w-3 h-3" />
+                <span>ليلي</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDarkBrowsing(false);
+                  onChangeTheme?.('light');
+                }}
+                className={`px-2 py-1 rounded-md text-[10.5px] font-bold flex items-center gap-1 transition ${
+                  !darkBrowsing ? 'bg-amber-500 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Sun className="w-3 h-3" />
+                <span>نهاري</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Data Saver Mode */}
+          {onToggleDataSaver && (
+            <label className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+              <div className="flex items-center gap-2">
+                <Leaf className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <span className="font-semibold text-slate-200 block">
+                    وضع توفير البيانات (Data Saver)
+                  </span>
+                  <span className="text-[10.5px] text-slate-400">
+                    تقليص حجم نتائج البحث والصور ومنع التحميل المسبق لتوفير الإنترنت
+                  </span>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={dataSaverEnabled}
+                onChange={onToggleDataSaver}
+                className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+              />
+            </label>
+          )}
 
           {/* SafeSearch OFF */}
           <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
@@ -399,6 +465,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               type="checkbox"
               checked={tabSleepingAuto}
               onChange={(e) => setTabSleepingAuto(e.target.checked)}
+              className="w-4 h-4 accent-sky-500 cursor-pointer shrink-0"
+            />
+          </label>
+
+          {/* Video Auto-Download Control */}
+          <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+            <div className="flex items-center gap-2.5">
+              <Video className="w-4 h-4 text-purple-400 shrink-0" />
+              <div>
+                <span className="font-semibold text-slate-200 block">
+                  التحميل التلقائي لمقاطع الفيديو
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  {autoDownloadVideos
+                    ? 'مفعل: تحميل الفيديو تلقائياً فور ظهوره'
+                    : 'معطل: تنزيل يدوي فقط عند النقر (توفير البيانات والذاكرة)'}
+                </span>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoDownloadVideos}
+              onChange={(e) => setAutoDownloadVideos(e.target.checked)}
               className="w-4 h-4 accent-sky-500 cursor-pointer shrink-0"
             />
           </label>
