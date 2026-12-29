@@ -46,11 +46,13 @@ jobs:
 
       - name: Setup Android SDK (API 35)
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: "11076708_latest"
 
       - name: Install Android API 35 & Build Tools
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: Install Capacitor 7 CLI & Android Platform
         run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
