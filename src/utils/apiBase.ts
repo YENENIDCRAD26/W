@@ -1,15 +1,45 @@
 // Resolves backend API & proxy URLs transparently on both Web and Capacitor Android APK builds.
 // On Web, relative "/api/..." paths hit the same origin.
-// Inside a Capacitor Android APK (served from https://localhost), requests route to the live backend server.
+// Inside a Capacitor Android APK, requests automatically route to the built-in
+// native loopback gateway (127.0.0.1:<port>) + nativeAndroidBackend unless a custom remote server URL is saved.
 
-const DEFAULT_NATIVE_API_BASE =
-  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) ||
-  'https://ais-pre-3cpjecq3zv4cwpkxswvrr5-277238063895.europe-west1.run.app';
+import { handleNativeAndroidApiRequest } from './nativeAndroidBackend';
 
 const STORAGE_KEY = 'alaghalab_api_base_url_v1';
 
+interface AlaghalabAndroidBridge {
+  isAndroidNative?: () => boolean;
+  getLocalGatewayPort?: () => number;
+  getLocalGatewayUrl?: () => string;
+  getPlatformVersion?: () => string;
+  enqueueDownload?: (url: string, fileName: string, mimeType: string) => void;
+}
+
+function getAndroidBridge(): AlaghalabAndroidBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { AlaghalabAndroid?: AlaghalabAndroidBridge }).AlaghalabAndroid;
+}
+
+export function getLocalNativeGatewayUrl(): string {
+  try {
+    const bridge = getAndroidBridge();
+    const url = bridge?.getLocalGatewayUrl?.();
+    if (url && /^https?:\/\//i.test(url)) {
+      return url.replace(/\/+$/, '');
+    }
+    const port = bridge?.getLocalGatewayPort?.();
+    if (typeof port === 'number' && port > 0) {
+      return `http://127.0.0.1:${port}`;
+    }
+  } catch {
+    // ignore bridge read errors
+  }
+  return '';
+}
+
 export function isNativeCapacitorApp(): boolean {
   if (typeof window === 'undefined') return false;
+  if (getAndroidBridge()?.isAndroidNative?.()) return true;
   const win = window as unknown as {
     Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
   };
@@ -22,9 +52,8 @@ export function isNativeCapacitorApp(): boolean {
   return false;
 }
 
-export function getApiBaseUrl(): string {
+export function getCustomApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
-  if (!isNativeCapacitorApp()) return '';
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY)?.trim();
     if (saved && /^https?:\/\//i.test(saved)) {
@@ -33,7 +62,24 @@ export function getApiBaseUrl(): string {
   } catch {
     // ignore storage errors
   }
-  return DEFAULT_NATIVE_API_BASE.replace(/\/+$/, '');
+  const envUrl =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
+  if (envUrl && !/ais-(dev|pre)-/i.test(envUrl) && /^https?:\/\//i.test(envUrl)) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  return '';
+}
+
+export function getApiBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  if (!isNativeCapacitorApp()) return '';
+  const custom = getCustomApiBaseUrl();
+  if (custom) return custom;
+  return getLocalNativeGatewayUrl();
+}
+
+export function isUsingLocalNativeGateway(): boolean {
+  return isNativeCapacitorApp() && !getCustomApiBaseUrl() && Boolean(getLocalNativeGatewayUrl());
 }
 
 export function setCustomApiBaseUrl(nextUrl: string): void {
@@ -64,13 +110,37 @@ export function installNativeFetchBridge(): void {
   if (!isNativeCapacitorApp()) return;
 
   const originalFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    let apiPath: string | null = null;
     if (typeof input === 'string' && input.startsWith('/api/')) {
-      return originalFetch(apiUrl(input), init);
+      apiPath = input;
+    } else if (
+      input instanceof URL &&
+      input.origin === window.location.origin &&
+      input.pathname.startsWith('/api/')
+    ) {
+      apiPath = `${input.pathname}${input.search}`;
     }
-    if (input instanceof URL && input.origin === window.location.origin && input.pathname.startsWith('/api/')) {
-      return originalFetch(apiUrl(`${input.pathname}${input.search}`), init);
+
+    if (apiPath) {
+      const customBase = getCustomApiBaseUrl();
+      if (customBase) {
+        return originalFetch(`${customBase}${apiPath}`, init);
+      }
+
+      const gatewayBase = getLocalNativeGatewayUrl();
+      if (gatewayBase) {
+        const localResponse = await handleNativeAndroidApiRequest(
+          apiPath,
+          init,
+          gatewayBase,
+          originalFetch
+        );
+        if (localResponse) return localResponse;
+        return originalFetch(`${gatewayBase}${apiPath}`, init);
+      }
     }
+
     return originalFetch(input, init);
   };
 }

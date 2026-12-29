@@ -35,7 +35,7 @@ jobs:
 
       - name: Build Web Application (dist/)
         env:
-          VITE_API_BASE_URL: ${{ vars.API_BASE_URL || 'https://ais-pre-3cpjecq3zv4cwpkxswvrr5-277238063895.europe-west1.run.app' }}
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL || '' }}
         run: npm run build
 
       - name: Setup Java JDK 21

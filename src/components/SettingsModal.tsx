@@ -17,7 +17,13 @@ import {
   Loader2,
   AlertCircle,
 } from 'lucide-react';
-import { apiUrl, getApiBaseUrl, isNativeCapacitorApp, setCustomApiBaseUrl } from '../utils/apiBase';
+import {
+  apiUrl,
+  getCustomApiBaseUrl,
+  getLocalNativeGatewayUrl,
+  isNativeCapacitorApp,
+  setCustomApiBaseUrl,
+} from '../utils/apiBase';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface SettingsModalProps {
@@ -86,7 +92,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDohEnabled(saved.dohEnabled);
     setTrackerBlocker(saved.trackerBlocker);
     setTabSleepingAuto(saved.tabSleepingAuto);
-    setApiBaseInput(getApiBaseUrl());
+    setApiBaseInput(getCustomApiBaseUrl());
     setHealthStatus('idle');
     try {
       setDarkBrowsing(localStorage.getItem('alaghalab_browser_dark_v1') !== '0');
@@ -205,7 +211,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="space-y-1.5 pt-1">
               <label className="flex items-center gap-1.5 text-[10.5px] text-slate-300 font-semibold">
                 <Server className="w-3.5 h-3.5 text-cyan-400" />
-                <span>عنوان خادم البوابة السحابية لتطبيق الأندرويد (API Base URL):</span>
+                <span>
+                  {isNativeAndroid && !apiBaseInput
+                    ? `البوابة المحلية المدمجة نشطة (${getLocalNativeGatewayUrl() || 'محلي'}) — خادم مخصص اختياري:`
+                    : 'عنوان خادم البوابة السحابية المخصص (اختياري):'}
+                </span>
               </label>
               <div className="flex items-center gap-1.5">
                 <input
@@ -213,7 +223,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   dir="ltr"
                   value={apiBaseInput}
                   onChange={(e) => setApiBaseInput(e.target.value)}
-                  placeholder="https://ais-pre-3cpjecq3zv4cwpkxswvrr5-277238063895.europe-west1.run.app"
+                  placeholder={isNativeAndroid ? 'اتركه فارغاً للتشغيل المحلي المباشر' : 'https://your-server.example.com'}
                   className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
                 />
                 <button
