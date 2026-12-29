@@ -34,6 +34,20 @@ copyTemplate(
   path.join(mainDir, 'java', 'com', 'alaghalab', 'browser', 'MainActivity.java')
 );
 
+// Update Capacitor's ic_launcher_background.xml (avoids duplicate resource error with colors.xml)
+const launcherBgXmlPath = path.join(mainDir, 'res', 'values', 'ic_launcher_background.xml');
+fs.mkdirSync(path.dirname(launcherBgXmlPath), { recursive: true });
+fs.writeFileSync(
+  launcherBgXmlPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#090d16</color>
+</resources>
+`,
+  'utf8'
+);
+console.log('Updated android/app/src/main/res/values/ic_launcher_background.xml');
+
 // 2. Ensure res/xml/file_paths.xml exists for FileProvider
 const filePathsXml = path.join(mainDir, 'res', 'xml', 'file_paths.xml');
 if (!fs.existsSync(filePathsXml)) {
