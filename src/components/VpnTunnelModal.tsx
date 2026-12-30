@@ -18,6 +18,7 @@ import {
   Loader2,
   Gauge,
 } from 'lucide-react';
+import { apiUrl } from '../utils/apiBase';
 
 export type DohProviderId =
   | 'auto'
@@ -66,6 +67,54 @@ export type DohProviderId =
   | 'twnic_tw'
   | 'hinet_tw';
 
+export const VALID_DOH_IDS = new Set<DohProviderId>([
+  'auto',
+  'system',
+  'cloudflare',
+  'cf_1001',
+  'google',
+  'google_8844',
+  'quad9_un',
+  'quad9_un_ip',
+  'quad9_ecs',
+  'opendns',
+  'nextdns',
+  'mozilla_cf',
+  'cleanbrowsing',
+  'he_us',
+  'wikimedia_us',
+  'controld_ca',
+  'cira_ca',
+  'ch_dig',
+  'switch_ch',
+  'applied_at',
+  'uncensored_dk',
+  'dismail_de',
+  'fdn_fr',
+  'fdn2_fr',
+  'arn_fr',
+  'bortzmeyer_fr',
+  'cz_nic',
+  'dns4eu_eu',
+  'restena_lu',
+  'hostux_lu',
+  'aa_uk',
+  'rethink_de',
+  'yandex_ru',
+  'libredns_gr',
+  'adguard_un',
+  'adguard_un_ip',
+  'adguard',
+  'dnsforge_de',
+  'ffmuc_de',
+  'dnssb',
+  'iij_jp',
+  'tiarap',
+  'alidns',
+  'twnic_tw',
+  'hinet_tw',
+]);
+
 export type TunnelRouteId = 'auto' | 'ipv4' | 'ipv6' | 'firefox' | 'safari';
 export type GlobalDohRegion = 'global' | 'na' | 'eu' | 'asia';
 export type DohFilterMode = 'unfiltered' | 'adblock' | 'security' | 'privacy';
@@ -75,6 +124,21 @@ export interface VpnTunnelConfig {
   dohProvider: DohProviderId;
   route: TunnelRouteId;
   region?: string;
+}
+
+export interface ActiveVpnSession {
+  connected: boolean;
+  startedAt: number | null;
+  dohProvider: DohProviderId;
+  dohNameAr: string;
+  dohCountryAr: string;
+  route: TunnelRouteId;
+  region: string;
+  tunneledRequests: number;
+  tunneledBytes: number;
+  lastHost: string | null;
+  lastResolvedIp: string | null;
+  lastHandshakeLatencyMs: number | null;
 }
 
 interface DohProbeResult {
@@ -117,6 +181,7 @@ interface VpnStatusResponse {
   online: boolean;
   ips: { ipv4: string | null; ipv6: string | null };
   geo?: ServerGeoInfo | null;
+  session?: ActiveVpnSession;
   fastestProviderId?: DohProviderId;
   fastestLatencyMs?: number | null;
   onlineCount?: number;
@@ -182,7 +247,9 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
   onOpenUrl,
 }) => {
   const [status, setStatus] = useState<VpnStatusResponse | null>(null);
+  const [liveSession, setLiveSession] = useState<ActiveVpnSession | null>(null);
   const [loading, setLoading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [regionFilter, setRegionFilter] = useState<'all' | GlobalDohRegion>('all');
   const [unfilteredOnly, setUnfilteredOnly] = useState(false);
@@ -195,16 +262,57 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(forceRefresh ? '/api/vpn/status?refresh=1' : '/api/vpn/status');
+      const res = await fetch(apiUrl(forceRefresh ? '/api/vpn/status?refresh=1' : '/api/vpn/status'));
       if (!res.ok) throw new Error('تعذر فحص حالة النفق حالياً');
       const data = (await res.json()) as VpnStatusResponse;
       setStatus(data);
+      if (data.session) setLiveSession(data.session);
     } catch (err: any) {
       setError(err?.message || 'تعذر الاتصال بخادم النفق');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const applyVpnConfigAndHandshake = useCallback(
+    async (next: VpnTunnelConfig) => {
+      onChangeConfig(next);
+      setConnecting(true);
+      setError(null);
+      try {
+        const endpoint = next.enabled ? '/api/vpn/connect' : '/api/vpn/disconnect';
+        const res = await fetch(apiUrl(endpoint), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            doh: next.dohProvider,
+            route: next.route,
+            region: next.region || 'auto',
+          }),
+        });
+        if (!res.ok) throw new Error('تعذر تحديث اتصال خادم النفق');
+        const data = await res.json();
+        if (data?.session) setLiveSession(data.session as ActiveVpnSession);
+        if (data?.ips || data?.geo) {
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ips: data.ips || prev.ips,
+                  geo: data.geo !== undefined ? data.geo : prev.geo,
+                  session: data.session || prev.session,
+                }
+              : prev
+          );
+        }
+      } catch (err: any) {
+        setError(err?.message || 'حدث خطأ أثناء مصافحة خادم VPN');
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [onChangeConfig]
+  );
 
   useEffect(() => {
     if (isOpen) {
@@ -221,10 +329,10 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
     try {
       const qs = new URLSearchParams({
         url: cleaned,
-        doh: config.dohProvider,
+        doh: config.enabled ? config.dohProvider : 'system',
         route: config.route,
       });
-      const res = await fetch(`/api/vpn/probe-target?${qs.toString()}`);
+      const res = await fetch(apiUrl(`/api/vpn/probe-target?${qs.toString()}`));
       const data = (await res.json()) as ProbeTargetResult;
       setProbeResult(data);
     } catch {
@@ -326,54 +434,90 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
         {/* Body */}
         <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
           {/* Primary Power Toggle Card */}
-          <div className="p-4 rounded-2xl bg-[#090d16] border border-slate-800 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
-            <div className="space-y-1 min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span
-                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                    config.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+          <div className="p-4 rounded-2xl bg-[#090d16] border border-slate-800 space-y-2.5">
+            <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      connecting ? 'bg-amber-400 animate-pulse' : config.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+                    }`}
+                  />
+                  <span className="text-sm font-bold text-white">
+                    {connecting
+                      ? 'جاري إجراء مصافحة DoH وتفعيل النفق...'
+                      : config.enabled
+                      ? 'خادم VPN متصل ويعمل فعلياً الآن'
+                      : 'النفق متوقف مؤقتاً'}
+                  </span>
+                  {onlineSummary && (
+                    <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/50 text-emerald-300">
+                      {onlineSummary}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400">
+                  {config.enabled
+                    ? `الخادم النشط: ${liveSession?.dohNameAr || activeDoh?.nameAr || config.dohProvider}${
+                        (liveSession?.lastHandshakeLatencyMs ?? activeDoh?.latencyMs) != null
+                          ? ` · مصافحة ${liveSession?.lastHandshakeLatencyMs ?? activeDoh?.latencyMs} مللي ثانية`
+                          : ''
+                      }`
+                    : 'اضغط للتفعيل ومزامنة التوجيه المشفر عبر خادم النفق الحقيقي'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {status?.fastestProviderId && config.dohProvider !== 'auto' && (
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => void applyVpnConfigAndHandshake({ ...config, enabled: true, dohProvider: 'auto' })}
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 flex items-center gap-1 transition disabled:opacity-50"
+                  >
+                    <Gauge className="w-3.5 h-3.5" />
+                    <span>الأسرع</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={connecting}
+                  onClick={() => void applyVpnConfigAndHandshake({ ...config, enabled: !config.enabled })}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 disabled:opacity-60 ${
+                    config.enabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'bg-sky-600 hover:bg-sky-500 text-white'
                   }`}
-                />
-                <span className="text-sm font-bold text-white">
-                  {config.enabled ? 'النفق العالمي مفعّل ويعمل الآن' : 'النفق متوقف مؤقتاً'}
+                >
+                  {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{config.enabled ? 'إيقاف' : 'تفعيل الآن'}</span>
+                </button>
+              </div>
+            </div>
+
+            {config.enabled && liveSession && (liveSession.tunneledRequests > 0 || liveSession.lastResolvedIp) && (
+              <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-300">
+                <span>
+                  الطلبات الممررة عبر النفق: <strong className="text-emerald-300 font-mono">{liveSession.tunneledRequests}</strong>
                 </span>
-                {onlineSummary && (
-                  <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/50 text-emerald-300">
-                    {onlineSummary}
+                <span>
+                  البيانات المنقولة:{' '}
+                  <strong className="text-sky-300 font-mono" dir="ltr">
+                    {liveSession.tunneledBytes >= 1024 * 1024
+                      ? `${(liveSession.tunneledBytes / (1024 * 1024)).toFixed(2)} MB`
+                      : `${Math.max(1, Math.round(liveSession.tunneledBytes / 1024))} KB`}
+                  </strong>
+                </span>
+                {liveSession.lastResolvedIp && (
+                  <span className="truncate">
+                    آخر توجيه DoH:{' '}
+                    <strong className="text-emerald-300 font-mono" dir="ltr">
+                      {liveSession.lastHost ? `${liveSession.lastHost} → ` : ''}
+                      {liveSession.lastResolvedIp}
+                    </strong>
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-400">
-                {config.enabled
-                  ? `الخادم النشط: ${activeDoh?.nameAr || config.dohProvider}${
-                      activeDoh?.latencyMs != null ? ` · ${activeDoh.latencyMs} مللي ثانية` : ''
-                    }`
-                  : 'اضغط للتفعيل وإعادة توجيه التصفح عبر النفق المشفر العالمي'}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {status?.fastestProviderId && config.dohProvider !== 'auto' && (
-                <button
-                  type="button"
-                  onClick={() => onChangeConfig({ ...config, enabled: true, dohProvider: 'auto' })}
-                  className="px-3 py-2 rounded-xl text-[11px] font-bold bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 flex items-center gap-1 transition"
-                >
-                  <Gauge className="w-3.5 h-3.5" />
-                  <span>الأسرع</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onChangeConfig({ ...config, enabled: !config.enabled })}
-                className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
-                  config.enabled
-                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                    : 'bg-sky-600 hover:bg-sky-500 text-white'
-                }`}
-              >
-                {config.enabled ? 'إيقاف' : 'تفعيل الآن'}
-              </button>
-            </div>
+            )}
           </div>
 
           {/* Real Server Egress IPs & Detected GeoIP Location */}
@@ -562,7 +706,7 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
                   <button
                     key={prov.id}
                     type="button"
-                    onClick={() => onChangeConfig({ ...config, enabled: true, dohProvider: prov.id })}
+                    onClick={() => void applyVpnConfigAndHandshake({ ...config, enabled: true, dohProvider: prov.id })}
                     className={`w-full px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-right transition ${
                       selected
                         ? 'bg-sky-600/15 border-sky-500/70 text-white'
@@ -640,7 +784,7 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
                     <button
                       key={rt.id}
                       type="button"
-                      onClick={() => onChangeConfig({ ...config, route: rt.id })}
+                      onClick={() => void applyVpnConfigAndHandshake({ ...config, route: rt.id })}
                       className={`px-3 py-1.5 rounded-xl border text-[11.5px] font-semibold text-right transition ${
                         selected
                           ? 'bg-purple-600/20 border-purple-500/60 text-purple-100'
@@ -663,21 +807,28 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
                 {(
                   status?.regionProfiles || [
                     { id: 'auto', labelAr: 'تلقائي', labelEn: 'Auto', acceptLang: 'auto' },
-                    { id: 'ar', labelAr: 'العربية', labelEn: 'Arabic', acceptLang: 'ar' },
-                    { id: 'es', labelAr: 'إسبانيا (ES)', labelEn: 'ES', acceptLang: 'es-ES' },
-                    { id: 'de', labelAr: 'ألمانيا (DE)', labelEn: 'DE', acceptLang: 'de-DE' },
-                    { id: 'fr', labelAr: 'فرنسا (FR)', labelEn: 'FR', acceptLang: 'fr-FR' },
-                    { id: 'nl', labelAr: 'هولندا (NL)', labelEn: 'NL', acceptLang: 'nl-NL' },
-                    { id: 'it', labelAr: 'إيطاليا (IT)', labelEn: 'IT', acceptLang: 'it-IT' },
-                    { id: 'gb', labelAr: 'بريطانيا (UK)', labelEn: 'UK', acceptLang: 'en-GB' },
-                    { id: 'us', labelAr: 'أمريكا (US)', labelEn: 'US', acceptLang: 'en-US' },
-                    { id: 'ca', labelAr: 'كندا (CA)', labelEn: 'CA', acceptLang: 'en-CA' },
-                    { id: 'br', labelAr: 'البرازيل (BR)', labelEn: 'BR', acceptLang: 'pt-BR' },
-                    { id: 'jp', labelAr: 'اليابان (JP)', labelEn: 'JP', acceptLang: 'ja-JP' },
-                    { id: 'kr', labelAr: 'كوريا (KR)', labelEn: 'KR', acceptLang: 'ko-KR' },
-                    { id: 'sg', labelAr: 'سنغافورة (SG)', labelEn: 'SG', acceptLang: 'en-SG' },
-                    { id: 'tr', labelAr: 'تركيا (TR)', labelEn: 'TR', acceptLang: 'tr-TR' },
-                    { id: 'au', labelAr: 'أستراليا (AU)', labelEn: 'AU', acceptLang: 'en-AU' },
+                    { id: 'ar', labelAr: 'العربية (عام)', labelEn: 'Arabic', acceptLang: 'ar-SA,ar;q=0.95,en;q=0.6' },
+                    { id: 'de', labelAr: 'ألمانيا (DE)', labelEn: 'Germany (DE)', acceptLang: 'de-DE' },
+                    { id: 'nl', labelAr: 'هولندا (NL)', labelEn: 'Netherlands (NL)', acceptLang: 'nl-NL' },
+                    { id: 'ch', labelAr: 'سويسرا (CH)', labelEn: 'Switzerland (CH)', acceptLang: 'de-CH' },
+                    { id: 'gb', labelAr: 'بريطانيا (UK)', labelEn: 'UK (EN)', acceptLang: 'en-GB' },
+                    { id: 'fr', labelAr: 'فرنسا (FR)', labelEn: 'France (FR)', acceptLang: 'fr-FR' },
+                    { id: 'es', labelAr: 'إسبانيا (ES)', labelEn: 'Spain (ES)', acceptLang: 'es-ES' },
+                    { id: 'it', labelAr: 'إيطاليا (IT)', labelEn: 'Italy (IT)', acceptLang: 'it-IT' },
+                    { id: 'se', labelAr: 'السويد (SE)', labelEn: 'Sweden (SE)', acceptLang: 'sv-SE' },
+                    { id: 'fi', labelAr: 'فنلندا (FI)', labelEn: 'Finland (FI)', acceptLang: 'fi-FI' },
+                    { id: 'pl', labelAr: 'بولندا (PL)', labelEn: 'Poland (PL)', acceptLang: 'pl-PL' },
+                    { id: 'cz', labelAr: 'التشيك (CZ)', labelEn: 'Czechia (CZ)', acceptLang: 'cs-CZ' },
+                    { id: 'tr', labelAr: 'تركيا (TR)', labelEn: 'Turkey (TR)', acceptLang: 'tr-TR' },
+                    { id: 'us', labelAr: 'أمريكا (US)', labelEn: 'US (EN)', acceptLang: 'en-US' },
+                    { id: 'ca', labelAr: 'كندا (CA)', labelEn: 'Canada (CA)', acceptLang: 'en-CA' },
+                    { id: 'br', labelAr: 'البرازيل (BR)', labelEn: 'Brazil (BR)', acceptLang: 'pt-BR' },
+                    { id: 'mx', labelAr: 'المكسيك (MX)', labelEn: 'Mexico (MX)', acceptLang: 'es-MX' },
+                    { id: 'jp', labelAr: 'اليابان (JP)', labelEn: 'Japan (JP)', acceptLang: 'ja-JP' },
+                    { id: 'kr', labelAr: 'كوريا (KR)', labelEn: 'South Korea (KR)', acceptLang: 'ko-KR' },
+                    { id: 'sg', labelAr: 'سنغافورة (SG)', labelEn: 'Singapore (SG)', acceptLang: 'en-SG' },
+                    { id: 'in', labelAr: 'الهند (IN)', labelEn: 'India (IN)', acceptLang: 'en-IN' },
+                    { id: 'au', labelAr: 'أستراليا (AU)', labelEn: 'Australia (AU)', acceptLang: 'en-AU' },
                   ]
                 ).map((reg) => {
                   const selected = effectiveRegion === reg.id;
@@ -685,7 +836,7 @@ export const VpnTunnelModal: React.FC<VpnTunnelModalProps> = ({
                     <button
                       key={reg.id}
                       type="button"
-                      onClick={() => onChangeConfig({ ...config, region: reg.id })}
+                      onClick={() => void applyVpnConfigAndHandshake({ ...config, enabled: true, region: reg.id })}
                       className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold text-right truncate transition ${
                         selected
                           ? 'bg-sky-600/20 border-sky-500/60 text-sky-100'

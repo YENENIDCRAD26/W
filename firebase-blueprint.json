@@ -1,0 +1,71 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated Google/Gmail user profile stored privately per user UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Gmail / Google account email address.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from the user's Google account.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "format": "uri",
+          "description": "Google profile avatar URL.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "provider": {
+          "type": "string",
+          "description": "Identity provider identifier.",
+          "enum": ["google.com"]
+        },
+        "emailVerified": {
+          "type": "boolean",
+          "description": "Whether Google verified the email address."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "description": "Default UI language for the browser.",
+          "enum": ["ar", "en"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account record was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account record was last updated."
+        }
+      },
+      "required": ["uid", "email", "provider", "emailVerified", "preferredLanguage", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccount"
+      },
+      "description": "Private authenticated user profile keyed strictly by Firebase Auth UID (PII isolated to owner only)."
+    }
+  }
+}

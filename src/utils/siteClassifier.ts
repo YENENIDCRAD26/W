@@ -27,6 +27,24 @@ const SEARCH_ENGINE_HOSTS = [
   'en.wikipedia.org',
 ];
 
+const SAFE_REFERENCE_HOSTS = [
+  'wikimedia.org',
+  'wikidata.org',
+  'britannica.com',
+  'pexels.com',
+  'unsplash.com',
+  'who.int',
+  'nih.gov',
+  'archive.org',
+  'github.com',
+  'stackoverflow.com',
+];
+
+const ADULT_HOST_RE =
+  /(stripchat|stchat|pornhub|xvideos|xhamster|chaturbate|redtube|youporn|xnxx|brazzers|onlyfans|cam4|bongacams|livejasmin|explicit\.bing|nsfw)/i;
+
+const ADULT_TOKEN_RE = /(?:^|[^a-z])(xxx|porn|nsfw|18\+)(?:[^a-z]|$)/i;
+
 export function classifySiteUrl(url: string, title = ''): SiteClassification {
   const combined = `${url} ${title}`.toLowerCase();
   let hostname = '';
@@ -34,24 +52,6 @@ export function classifySiteUrl(url: string, title = ''): SiteClassification {
     hostname = new URL(url).hostname.toLowerCase();
   } catch {
     hostname = '';
-  }
-
-  if (
-    /(stripchat|stchat|pornhub|xvideos|xhamster|chaturbate|redtube|youporn|xnxx|brazzers|onlyfans|cam4|bongacams|livejasmin|explicit\.bing|nsfw|18\+|xxx|porn)/i.test(
-      combined
-    )
-  ) {
-    return {
-      category: 'adult',
-      labelAr: 'موقع محتوى غير مفلتر (+18)',
-      labelEn: 'Unfiltered Content (+18)',
-      descAr:
-        'تنبيه: هذا الموقع يحتوي على محتوى مرئي أو بث مباشر غير مفلتر للبالغين. يتطلب موافقتك اليدوية للعرض والاستعراض الحر.',
-      descEn:
-        'Notice: This site contains unfiltered adult media or live streams. Confirm manually to browse unrestricted.',
-      requiresNotice: true,
-      badgeTone: 'rose',
-    };
   }
 
   if (
@@ -67,6 +67,23 @@ export function classifySiteUrl(url: string, title = ''): SiteClassification {
       descEn: 'Open search engine or knowledge portal ready for direct browsing.',
       requiresNotice: false,
       badgeTone: 'emerald',
+    };
+  }
+
+  const isSafeRefHost =
+    hostname && SAFE_REFERENCE_HOSTS.some((h) => hostname === h || hostname.endsWith(`.${h}`));
+
+  if (!isSafeRefHost && (ADULT_HOST_RE.test(hostname) || ADULT_TOKEN_RE.test(combined))) {
+    return {
+      category: 'adult',
+      labelAr: 'موقع محتوى غير مفلتر (+18)',
+      labelEn: 'Unfiltered Content (+18)',
+      descAr:
+        'تنبيه: هذا الموقع يحتوي على محتوى مرئي أو بث مباشر غير مفلتر للبالغين. يتطلب موافقتك اليدوية للعرض والاستعراض الحر.',
+      descEn:
+        'Notice: This site contains unfiltered adult media or live streams. Confirm manually to browse unrestricted.',
+      requiresNotice: true,
+      badgeTone: 'rose',
     };
   }
 

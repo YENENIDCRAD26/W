@@ -18,8 +18,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-// Middleware for parsing JSON with generous limit for audio payloads
+// Middleware for parsing JSON and URL-encoded form payloads
 app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Allowlist Capacitor Android / iOS WebView origins so APK builds reach /api/* cleanly
 const NATIVE_APP_ORIGINS = new Set([
@@ -77,14 +78,22 @@ class BoundedTtlCache<T> {
     }
     this.map.set(key, { value, expiresAt: Date.now() + ttlMs });
   }
+
+  deleteWhere(predicate: (key: string) => boolean): void {
+    for (const key of Array.from(this.map.keys())) {
+      if (predicate(key)) {
+        this.map.delete(key);
+      }
+    }
+  }
 }
 
-const browseHtmlCache = new BoundedTtlCache<{ html: string; finalUrl: string; status: number }>(140);
-const mediaAssetCache = new BoundedTtlCache<{ buf: Buffer; contentType: string }>(200);
-const cssAssetCache = new BoundedTtlCache<{ css: string; contentType: string }>(180);
-const dohCache = new BoundedTtlCache<string>(300);
-const serpResponseCache = new BoundedTtlCache<Record<string, any>>(160);
-const translationCache = new BoundedTtlCache<string>(600);
+const browseHtmlCache = new BoundedTtlCache<{ html: string; finalUrl: string; status: number }>(350);
+const mediaAssetCache = new BoundedTtlCache<{ buf: Buffer; contentType: string }>(400);
+const cssAssetCache = new BoundedTtlCache<{ css: string; contentType: string }>(300);
+const dohCache = new BoundedTtlCache<string>(500);
+const serpResponseCache = new BoundedTtlCache<Record<string, any>>(400);
+const translationCache = new BoundedTtlCache<string>(1000);
 
 // Pooled Keep-Alive agents eliminate repeated TCP+TLS handshakes during search and browsing
 const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, timeout: 15000 });
@@ -754,18 +763,20 @@ const GLOBAL_DOH_MAP = new Map<string, GlobalDohServer>(GLOBAL_DOH_SERVERS.map((
 
 const REGION_PROFILES: Array<{ id: string; labelAr: string; labelEn: string; acceptLang: string }> = [
   { id: 'auto', labelAr: 'تلقائي', labelEn: 'Auto', acceptLang: 'auto' },
-  { id: 'ar', labelAr: 'العربية (عام)', labelEn: 'Arabic', acceptLang: 'ar' },
-  { id: 'es', labelAr: 'إسبانيا (ES)', labelEn: 'Spain (ES)', acceptLang: 'es-ES,es;q=0.9,en;q=0.8' },
+  { id: 'ar', labelAr: 'العربية (عام)', labelEn: 'Arabic', acceptLang: 'ar-SA,ar;q=0.95,en;q=0.6' },
   { id: 'de', labelAr: 'ألمانيا (DE)', labelEn: 'Germany (DE)', acceptLang: 'de-DE,de;q=0.9,en;q=0.8' },
-  { id: 'fr', labelAr: 'فرنسا (FR)', labelEn: 'France (FR)', acceptLang: 'fr-FR,fr;q=0.9,en;q=0.8' },
   { id: 'nl', labelAr: 'هولندا (NL)', labelEn: 'Netherlands (NL)', acceptLang: 'nl-NL,nl;q=0.9,en;q=0.8' },
+  { id: 'ch', labelAr: 'سويسرا (CH)', labelEn: 'Switzerland (CH)', acceptLang: 'de-CH,de;q=0.9,fr-CH;q=0.8,en;q=0.7' },
+  { id: 'gb', labelAr: 'بريطانيا (UK)', labelEn: 'UK (EN)', acceptLang: 'en-GB,en;q=0.95' },
+  { id: 'fr', labelAr: 'فرنسا (FR)', labelEn: 'France (FR)', acceptLang: 'fr-FR,fr;q=0.9,en;q=0.8' },
+  { id: 'es', labelAr: 'إسبانيا (ES)', labelEn: 'Spain (ES)', acceptLang: 'es-ES,es;q=0.9,en;q=0.8' },
   { id: 'it', labelAr: 'إيطاليا (IT)', labelEn: 'Italy (IT)', acceptLang: 'it-IT,it;q=0.9,en;q=0.8' },
-  { id: 'gb', labelAr: 'بريطانيا (UK)', labelEn: 'UK (EN)', acceptLang: 'en-GB,en;q=0.9' },
   { id: 'se', labelAr: 'السويد (SE)', labelEn: 'Sweden (SE)', acceptLang: 'sv-SE,sv;q=0.9,en;q=0.8' },
+  { id: 'fi', labelAr: 'فنلندا (FI)', labelEn: 'Finland (FI)', acceptLang: 'fi-FI,fi;q=0.9,en;q=0.8' },
   { id: 'pl', labelAr: 'بولندا (PL)', labelEn: 'Poland (PL)', acceptLang: 'pl-PL,pl;q=0.9,en;q=0.8' },
   { id: 'cz', labelAr: 'التشيك (CZ)', labelEn: 'Czechia (CZ)', acceptLang: 'cs-CZ,cs;q=0.9,en;q=0.8' },
   { id: 'tr', labelAr: 'تركيا (TR)', labelEn: 'Turkey (TR)', acceptLang: 'tr-TR,tr;q=0.9,en;q=0.8' },
-  { id: 'us', labelAr: 'أمريكا (US)', labelEn: 'US (EN)', acceptLang: 'en-US,en;q=0.9' },
+  { id: 'us', labelAr: 'أمريكا (US)', labelEn: 'US (EN)', acceptLang: 'en-US,en;q=0.95' },
   { id: 'ca', labelAr: 'كندا (CA)', labelEn: 'Canada (CA)', acceptLang: 'en-CA,en;q=0.9,fr-CA;q=0.7' },
   { id: 'br', labelAr: 'البرازيل (BR)', labelEn: 'Brazil (BR)', acceptLang: 'pt-BR,pt;q=0.9,en;q=0.8' },
   { id: 'mx', labelAr: 'المكسيك (MX)', labelEn: 'Mexico (MX)', acceptLang: 'es-MX,es;q=0.9,en;q=0.8' },
@@ -776,6 +787,31 @@ const REGION_PROFILES: Array<{ id: string; labelAr: string; labelEn: string; acc
   { id: 'au', labelAr: 'أستراليا (AU)', labelEn: 'Australia (AU)', acceptLang: 'en-AU,en;q=0.9' },
 ];
 
+const REGION_BING_MARKET_MAP: Record<string, { mkt: string; cc: string; setlang: string }> = {
+  ar: { mkt: 'ar-SA', cc: 'SA', setlang: 'ar' },
+  de: { mkt: 'de-DE', cc: 'DE', setlang: 'de' },
+  nl: { mkt: 'nl-NL', cc: 'NL', setlang: 'nl' },
+  ch: { mkt: 'de-CH', cc: 'CH', setlang: 'de' },
+  gb: { mkt: 'en-GB', cc: 'GB', setlang: 'en' },
+  fr: { mkt: 'fr-FR', cc: 'FR', setlang: 'fr' },
+  es: { mkt: 'es-ES', cc: 'ES', setlang: 'es' },
+  it: { mkt: 'it-IT', cc: 'IT', setlang: 'it' },
+  se: { mkt: 'sv-SE', cc: 'SE', setlang: 'sv' },
+  fi: { mkt: 'fi-FI', cc: 'FI', setlang: 'fi' },
+  pl: { mkt: 'pl-PL', cc: 'PL', setlang: 'pl' },
+  cz: { mkt: 'cs-CZ', cc: 'CZ', setlang: 'cs' },
+  tr: { mkt: 'tr-TR', cc: 'TR', setlang: 'tr' },
+  us: { mkt: 'en-US', cc: 'US', setlang: 'en' },
+  ca: { mkt: 'en-CA', cc: 'CA', setlang: 'en' },
+  br: { mkt: 'pt-BR', cc: 'BR', setlang: 'pt' },
+  mx: { mkt: 'es-MX', cc: 'MX', setlang: 'es' },
+  jp: { mkt: 'ja-JP', cc: 'JP', setlang: 'ja' },
+  kr: { mkt: 'ko-KR', cc: 'KR', setlang: 'ko' },
+  sg: { mkt: 'en-SG', cc: 'SG', setlang: 'en' },
+  in: { mkt: 'en-IN', cc: 'IN', setlang: 'en' },
+  au: { mkt: 'en-AU', cc: 'AU', setlang: 'en' },
+};
+
 const REGION_PROFILE_MAP = new Map(REGION_PROFILES.map((r) => [r.id, r]));
 
 function normalizeDohProvider(raw: unknown): DohProviderId {
@@ -784,6 +820,56 @@ function normalizeDohProvider(raw: unknown): DohProviderId {
   if (v === 'auto' || v === 'system') return v;
   if (GLOBAL_DOH_MAP.has(v)) return v as DohProviderId;
   return 'auto';
+}
+
+function normalizeConnectionRoute(raw: unknown): ConnectionRouteId {
+  return raw === 'ipv4' || raw === 'ipv6' || raw === 'firefox' || raw === 'safari' ? raw : 'auto';
+}
+
+interface ActiveVpnSession {
+  connected: boolean;
+  startedAt: number | null;
+  dohProvider: DohProviderId;
+  dohNameAr: string;
+  dohCountryAr: string;
+  route: ConnectionRouteId;
+  region: string;
+  tunneledRequests: number;
+  tunneledBytes: number;
+  lastHost: string | null;
+  lastResolvedIp: string | null;
+  lastHandshakeLatencyMs: number | null;
+}
+
+const vpnSession: ActiveVpnSession = {
+  connected: true,
+  startedAt: Date.now(),
+  dohProvider: 'auto',
+  dohNameAr: 'الأسرع تلقائياً (تبديل عالمي ذكي)',
+  dohCountryAr: 'جميع السيرفرات العالمية',
+  route: 'auto',
+  region: 'auto',
+  tunneledRequests: 0,
+  tunneledBytes: 0,
+  lastHost: null,
+  lastResolvedIp: null,
+  lastHandshakeLatencyMs: null,
+};
+
+function recordVpnTunnelActivity(
+  host: string,
+  resolvedIp: string | null,
+  serverNameAr?: string,
+  bytes = 0
+): void {
+  if (!vpnSession.connected) return;
+  vpnSession.tunneledRequests += 1;
+  if (bytes > 0) vpnSession.tunneledBytes += bytes;
+  if (host) vpnSession.lastHost = host;
+  if (resolvedIp) vpnSession.lastResolvedIp = resolvedIp;
+  if (serverNameAr && vpnSession.dohProvider === 'auto') {
+    vpnSession.dohNameAr = serverNameAr;
+  }
 }
 
 interface ServerGeoInfo {
@@ -1091,7 +1177,12 @@ app.get('/api/vpn/status', async (req, res) => {
   const forceRefresh = req.query.refresh === '1';
   if (!forceRefresh) {
     const cached = vpnStatusCache.get('latest');
-    if (cached) return res.json(cached);
+    if (cached) {
+      return res.json({
+        ...cached,
+        session: { ...vpnSession },
+      });
+    }
   }
 
   const [ips, geo, ...probes] = await Promise.all([
@@ -1127,6 +1218,7 @@ app.get('/api/vpn/status', async (req, res) => {
     online: Boolean(ips.ipv4 || ips.ipv6 || fastest),
     ips,
     geo,
+    session: { ...vpnSession },
     fastestProviderId: fastest?.id || 'cloudflare',
     fastestLatencyMs: fastest?.latencyMs ?? null,
     onlineCount: dohProviders.filter((p) => p.online).length,
@@ -1175,6 +1267,79 @@ app.get('/api/vpn/status', async (req, res) => {
   res.json(payload);
 });
 
+// Real encrypted DoH tunnel handshake & activation endpoint
+app.post('/api/vpn/connect', async (req, res) => {
+  const dohProvider = normalizeDohProvider(req.body?.doh);
+  const route = normalizeConnectionRoute(req.body?.route);
+  const rawRegion = typeof req.body?.region === 'string' ? req.body.region.trim().toLowerCase() : 'auto';
+  const regionProfile = REGION_PROFILE_MAP.get(rawRegion) || REGION_PROFILES[0];
+
+  const changedRouteOrRegion =
+    vpnSession.dohProvider !== dohProvider ||
+    vpnSession.route !== route ||
+    vpnSession.region !== regionProfile.id ||
+    !vpnSession.connected;
+
+  const t0 = Date.now();
+  let handshakeIp: string | null = null;
+  let activeServerNameAr =
+    dohProvider === 'system'
+      ? 'نظام الخادم الافتراضي'
+      : GLOBAL_DOH_MAP.get(dohProvider)?.nameAr || 'الأسرع تلقائياً (تبديل عالمي ذكي)';
+  let activeCountryAr = GLOBAL_DOH_MAP.get(dohProvider)?.countryAr || 'عالمي';
+
+  if (dohProvider !== 'system') {
+    const dohRes = await resolveViaDoH('www.bing.com', dohProvider).catch(() => null);
+    if (dohRes) {
+      handshakeIp = dohRes.ip;
+      activeServerNameAr = dohRes.serverNameAr;
+      activeCountryAr = dohRes.countryAr;
+    }
+  }
+  const handshakeLatencyMs = Math.max(1, Date.now() - t0);
+
+  if (!vpnSession.connected || changedRouteOrRegion) {
+    vpnSession.startedAt = vpnSession.connected && vpnSession.startedAt ? vpnSession.startedAt : Date.now();
+    if (changedRouteOrRegion) {
+      browseHtmlCache.deleteWhere(() => true);
+    }
+  }
+  vpnSession.connected = true;
+  vpnSession.dohProvider = dohProvider;
+  vpnSession.dohNameAr = activeServerNameAr;
+  vpnSession.dohCountryAr = activeCountryAr;
+  vpnSession.route = route;
+  vpnSession.region = regionProfile.id;
+  vpnSession.lastHandshakeLatencyMs = handshakeLatencyMs;
+  if (handshakeIp) {
+    vpnSession.lastHost = 'www.bing.com';
+    vpnSession.lastResolvedIp = handshakeIp;
+  }
+
+  const [ips, geo] = await Promise.all([refreshServerEgressIps(), fetchServerGeoInfo()]);
+  res.json({
+    ok: true,
+    connected: true,
+    handshakeLatencyMs,
+    handshakeIp,
+    ips,
+    geo,
+    session: { ...vpnSession },
+  });
+});
+
+app.post('/api/vpn/disconnect', (_req, res) => {
+  vpnSession.connected = false;
+  vpnSession.startedAt = null;
+  vpnSession.lastHandshakeLatencyMs = null;
+  browseHtmlCache.deleteWhere(() => true);
+  res.json({
+    ok: true,
+    connected: false,
+    session: { ...vpnSession },
+  });
+});
+
 // Real live connectivity & unblock tester through the chosen global DoH server and gateway route
 app.get('/api/vpn/probe-target', async (req, res) => {
   const rawInput = typeof req.query.url === 'string' ? req.query.url.trim() : '';
@@ -1183,9 +1348,7 @@ app.get('/api/vpn/probe-target', async (req, res) => {
   }
   const normalizedUrl = /^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`;
   const dohProvider = normalizeDohProvider(req.query.doh);
-  const rawRoute = typeof req.query.route === 'string' ? req.query.route : 'auto';
-  const route: ConnectionRouteId =
-    rawRoute === 'ipv4' || rawRoute === 'ipv6' || rawRoute === 'firefox' || rawRoute === 'safari' ? rawRoute : 'auto';
+  const route = normalizeConnectionRoute(req.query.route);
 
   let parsed: URL;
   try {
@@ -1196,17 +1359,18 @@ app.get('/api/vpn/probe-target', async (req, res) => {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return res.status(400).json({ ok: false, reachable: false, error: 'يُسمح فقط ببروتوكول HTTP و HTTPS' });
   }
-  const validated = await validateExternalUrl(parsed.toString());
-  if (!validated) {
+  const validatedTarget = await resolveValidatedExternalTarget(parsed.toString(), dohProvider);
+  if (!validatedTarget) {
     return res.status(400).json({ ok: false, reachable: false, error: 'هذا النطاق محلي أو غير مسموح به أمنياً' });
   }
 
   const start = Date.now();
-  const dohRes = await resolveViaDoH(parsed.hostname.toLowerCase(), dohProvider);
+  const dohRes = validatedTarget.dohInfo;
   try {
     const fetched = await safeFetchExternal(parsed.toString(), 6000, 'auto', 'desktop', {
       safeSearchOff: true,
       route,
+      doh: dohProvider,
     });
     const latencyMs = Math.max(1, Date.now() - start);
     const status = fetched.response.status;
@@ -1218,7 +1382,7 @@ app.get('/api/vpn/probe-target', async (req, res) => {
       host: parsed.hostname,
       status,
       latencyMs,
-      resolvedIp: dohRes?.ip || null,
+      resolvedIp: dohRes?.ip || validatedTarget.resolvedIp || null,
       dohProvider: dohRes?.serverId || dohProvider,
       dohNameAr: dohRes?.serverNameAr || (dohProvider === 'system' ? 'نظام الخادم' : dohProvider),
       dohCountryAr: dohRes?.countryAr || 'عالمي',
@@ -1233,7 +1397,7 @@ app.get('/api/vpn/probe-target', async (req, res) => {
       host: parsed.hostname,
       status: null,
       latencyMs: Math.max(1, Date.now() - start),
-      resolvedIp: dohRes?.ip || null,
+      resolvedIp: dohRes?.ip || validatedTarget.resolvedIp || null,
       dohProvider: dohRes?.serverId || dohProvider,
       dohNameAr: dohRes?.serverNameAr || dohProvider,
       dohCountryAr: dohRes?.countryAr || 'عالمي',
@@ -1362,8 +1526,15 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-// Strict SSRF validation for external HTTP(S) URLs
-async function validateExternalUrl(rawUrl: string): Promise<URL | null> {
+// Strict SSRF validation + encrypted DoH bypass resolution for external HTTP(S) URLs
+async function resolveValidatedExternalTarget(
+  rawUrl: string,
+  dohProvider: DohProviderId = 'system'
+): Promise<{
+  url: URL;
+  resolvedIp: string | null;
+  dohInfo: { ip: string; serverId: string; serverNameAr: string; countryAr: string } | null;
+} | null> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -1381,18 +1552,39 @@ async function validateExternalUrl(rawUrl: string): Promise<URL | null> {
   }
 
   if (net.isIP(host)) {
-    return isPrivateIp(host) ? null : parsed;
+    return isPrivateIp(host) ? null : { url: parsed, resolvedIp: host, dohInfo: null };
+  }
+
+  // When encrypted DoH tunnel is enabled, resolve via DoH first so blocked/poisoned local DNS never stops access
+  if (dohProvider !== 'system') {
+    try {
+      const dohRes = await resolveViaDoH(host, dohProvider);
+      if (dohRes?.ip && !isPrivateIp(dohRes.ip)) {
+        return { url: parsed, resolvedIp: dohRes.ip, dohInfo: dohRes };
+      }
+    } catch {
+      // fall through to OS DNS validation
+    }
   }
 
   try {
     const addresses = await dns.lookup(host, { all: true });
     if (!addresses.length) return null;
     if (addresses.some((entry) => isPrivateIp(entry.address))) return null;
+    const v4 = addresses.find((entry) => net.isIPv4(entry.address));
+    return {
+      url: parsed,
+      resolvedIp: v4?.address || addresses[0].address || null,
+      dohInfo: null,
+    };
   } catch {
     return null;
   }
+}
 
-  return parsed;
+async function validateExternalUrl(rawUrl: string, dohProvider: DohProviderId = 'system'): Promise<URL | null> {
+  const out = await resolveValidatedExternalTarget(rawUrl, dohProvider);
+  return out ? out.url : null;
 }
 
 // Choose appropriate User-Agent across multi-browser & multi-route profiles
@@ -1420,26 +1612,86 @@ function getUpstreamUserAgent(
   return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 }
 
-// Enforce real SafeSearch=OFF query parameters on search engines when safeSearchOff / unlock is active
-function applySafeSearchOffToUrl(rawUrl: string, safeSearchOff: boolean): string {
-  if (!safeSearchOff) return rawUrl;
+// Enforce real SafeSearch=OFF & unrestricted global market parameters on search engines
+function applySafeSearchOffToUrl(rawUrl: string, safeSearchOff: boolean, regionId = 'auto'): string {
+  if (!safeSearchOff && (!regionId || regionId === 'auto')) return rawUrl;
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    if (host.endsWith('bing.com') && (u.pathname.startsWith('/search') || u.pathname.startsWith('/images') || u.pathname.startsWith('/videos') || u.pathname === '/')) {
-      u.searchParams.set('adlt', 'off');
+    const regionBing = regionId && regionId !== 'auto' ? REGION_BING_MARKET_MAP[regionId] : undefined;
+
+    if (
+      host.endsWith('bing.com') &&
+      (u.pathname.startsWith('/search') ||
+        u.pathname.startsWith('/images') ||
+        u.pathname.startsWith('/videos') ||
+        u.pathname.startsWith('/news') ||
+        u.pathname === '/')
+    ) {
+      if (safeSearchOff) {
+        u.searchParams.set('adlt', 'off');
+      }
+      const queryText = (u.searchParams.get('q') || '').trim();
+      const queryHasArabic = /[\u0600-\u06FF]/.test(queryText);
+      const curMkt = (u.searchParams.get('mkt') || '').toLowerCase();
+      const curCc = (u.searchParams.get('cc') || '').toLowerCase();
+      const curSetLang = (u.searchParams.get('setlang') || '').toLowerCase();
+      const strictMarkets = new Set([
+        'ar-sa',
+        'ar-eg',
+        'ar-ae',
+        'ar-jo',
+        'ar-kw',
+        'ar-qa',
+        'ar-om',
+        'ar-bh',
+        'ar-ye',
+        'ar-iq',
+        'ar-lb',
+        'ar-sy',
+      ]);
+      const strictCcs = new Set(['sa', 'eg', 'ae', 'jo', 'kw', 'qa', 'om', 'bh', 'ye', 'iq', 'lb', 'sy']);
+
+      if (regionBing && (!safeSearchOff || regionId !== 'ar')) {
+        u.searchParams.set('mkt', regionBing.mkt);
+        u.searchParams.set('cc', regionBing.cc);
+        if (!queryHasArabic) {
+          u.searchParams.set('setlang', regionBing.setlang);
+        }
+      } else if (safeSearchOff) {
+        if (!curMkt || strictMarkets.has(curMkt)) {
+          u.searchParams.set('mkt', 'en-GB');
+        }
+        if (!curCc || strictCcs.has(curCc)) {
+          u.searchParams.set('cc', 'GB');
+        }
+        // Keep Arabic UI when user searches in Arabic, otherwise avoid setlang=ar on Latin queries which triggers Bing MENA filtering
+        if (queryHasArabic) {
+          if (!curSetLang) u.searchParams.set('setlang', 'ar');
+        } else if (curSetLang === 'ar' || !curSetLang) {
+          u.searchParams.set('setlang', 'en');
+        }
+      }
       return u.toString();
     }
     if (host.endsWith('duckduckgo.com')) {
-      u.searchParams.set('kp', '-2');
+      if (safeSearchOff) u.searchParams.set('kp', '-2');
       return u.toString();
     }
-    if (host.endsWith('google.com') && u.pathname.startsWith('/search')) {
-      u.searchParams.set('safe', 'off');
+    if (host.endsWith('google.com') && (u.pathname.startsWith('/search') || u.pathname === '/')) {
+      if (safeSearchOff) {
+        u.searchParams.set('safe', 'off');
+        u.searchParams.set('pws', '0');
+        const curGl = (u.searchParams.get('gl') || '').toLowerCase();
+        if (!curGl || ['sa', 'eg', 'ae', 'jo', 'kw', 'qa', 'om', 'bh', 'ye', 'iq', 'lb', 'sy'].includes(curGl)) {
+          u.searchParams.set('gl', 'US');
+        }
+      }
+      if (regionBing) u.searchParams.set('gl', regionBing.cc);
       return u.toString();
     }
     if (host.endsWith('yandex.com') || host.endsWith('yandex.ru')) {
-      u.searchParams.set('fyandex', '0');
+      if (safeSearchOff) u.searchParams.set('fyandex', '0');
       return u.toString();
     }
   } catch {
@@ -1448,25 +1700,170 @@ function applySafeSearchOffToUrl(rawUrl: string, safeSearchOff: boolean): string
   return rawUrl;
 }
 
-function buildUnrestrictedCookies(hostname: string, safeSearchOff: boolean): string | undefined {
-  if (!safeSearchOff) return undefined;
-  const h = hostname.toLowerCase();
-  if (h.endsWith('bing.com')) {
-    return 'SRCHHPGUSR=ADLT=OFF&NRSLT=20; _SS=SID=1; SRCHUSR=DOB=20250101';
+const PERSISTENT_HOST_COOKIES = new Map<string, Map<string, string>>();
+const APPROVED_COOKIE_HOSTS = new Set<string>([
+  'google.com',
+  'youtube.com',
+  'bing.com',
+  'duckduckgo.com',
+  'brave.com',
+  'yandex.com',
+  'yandex.ru',
+  'wikipedia.org',
+  'instagram.com',
+  'facebook.com',
+  'meta.com',
+  'tiktok.com',
+  'reddit.com',
+  'x.com',
+  'twitter.com',
+]);
+
+function normalizeCookieHost(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/^\.+/, '');
+}
+
+function getRegistrableBaseDomain(hostname: string): string {
+  const h = normalizeCookieHost(hostname);
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  const lastTwo = parts.slice(-2).join('.');
+  if (parts.length >= 3 && /^(co|com|org|net|gov|edu|ac)\.[a-z]{2}$/i.test(lastTwo)) {
+    return parts.slice(-3).join('.');
   }
-  if (h.endsWith('duckduckgo.com')) {
-    return 'kp=-2';
+  return lastTwo;
+}
+
+function isValidHostnameInput(host: string): boolean {
+  const h = normalizeCookieHost(host);
+  if (!h || h.length > 253 || h.includes('..')) return false;
+  return /^[a-z0-9.-]+$/i.test(h) && !net.isIP(h) && !['localhost', '127.0.0.1'].includes(h);
+}
+
+function isHostCookieApproved(hostname: string): boolean {
+  const h = normalizeCookieHost(hostname);
+  if (!h) return false;
+  const base = getRegistrableBaseDomain(h);
+  if (APPROVED_COOKIE_HOSTS.has(h) || APPROVED_COOKIE_HOSTS.has(base)) return true;
+  for (const approved of APPROVED_COOKIE_HOSTS) {
+    if (h === approved || h.endsWith(`.${approved}`)) return true;
   }
-  if (h.endsWith('brave.com')) {
-    return 'safesearch=off; useLocation=false';
+  return false;
+}
+
+function approveHostCookies(hostname: string, extraCookies?: Record<string, string>): void {
+  const h = normalizeCookieHost(hostname);
+  if (!isValidHostnameInput(h)) return;
+  const base = getRegistrableBaseDomain(h);
+  if (APPROVED_COOKIE_HOSTS.size > 600) {
+    const first = APPROVED_COOKIE_HOSTS.values().next().value;
+    if (first && first !== 'google.com' && first !== 'bing.com') {
+      APPROVED_COOKIE_HOSTS.delete(first);
+    }
   }
-  if (h.endsWith('yandex.com') || h.endsWith('yandex.ru')) {
-    return 'yp=1999999999.sp.aflt%3A1';
+  APPROVED_COOKIE_HOSTS.add(h);
+  if (base && base !== h && !base.endsWith('.arpa')) {
+    APPROVED_COOKIE_HOSTS.add(base);
   }
-  if (h.endsWith('youtube.com')) {
-    return 'PREF=f2=8000000&hl=ar';
+  if (extraCookies && typeof extraCookies === 'object') {
+    const bucket = getOrCreateHostCookieBucket(PERSISTENT_HOST_COOKIES, base || h);
+    for (const [rawKey, rawVal] of Object.entries(extraCookies)) {
+      const k = String(rawKey || '').replace(/[;\r\n=]/g, '').trim();
+      const v = String(rawVal || '').replace(/[;\r\n]/g, '').trim();
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (bucket.size < 50 || bucket.has(k)) {
+        bucket.set(k, v);
+      }
+    }
   }
-  return undefined;
+  browseHtmlCache.deleteWhere((cacheKey) => cacheKey.includes(h) || (base ? cacheKey.includes(base) : false));
+}
+
+function getOrCreateHostCookieBucket(store: Map<string, Map<string, string>>, hostKey: string): Map<string, string> {
+  const existing = store.get(hostKey);
+  if (existing) {
+    store.delete(hostKey);
+    store.set(hostKey, existing);
+    return existing;
+  }
+  while (store.size >= 500) {
+    const oldest = store.keys().next().value;
+    if (oldest !== undefined) store.delete(oldest);
+    else break;
+  }
+  const created = new Map<string, string>();
+  store.set(hostKey, created);
+  return created;
+}
+
+function buildUnrestrictedCookies(
+  hostname: string,
+  safeSearchOff: boolean,
+  autoAcceptCookies = true,
+  regionId = 'auto'
+): string | undefined {
+  const h = normalizeCookieHost(hostname);
+  const parts: string[] = [];
+  const shouldConsent = autoAcceptCookies || isHostCookieApproved(h);
+  const regionBing = regionId && regionId !== 'auto' ? REGION_BING_MARKET_MAP[regionId] : undefined;
+  const bingCc = regionBing && (!safeSearchOff || regionId !== 'ar') ? regionBing.cc : 'GB';
+  const bingMkt = regionBing && (!safeSearchOff || regionId !== 'ar') ? regionBing.mkt : 'en-GB';
+
+  if (h.endsWith('google.com') || /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/i.test(h)) {
+    if (shouldConsent) {
+      parts.push('CONSENT=YES+cb.20210720-07-p0.en+FX+410');
+      parts.push('SOCS=CAISHAgBEhJnd3NfMjAyNTAxMDctMF9SQzIaAmFyIAEaBgiA_MC2Bg');
+    }
+    if (safeSearchOff) {
+      parts.push('PREF=f6=40000000&hl=ar');
+    }
+  } else if (h.endsWith('youtube.com') || h.endsWith('youtu.be')) {
+    if (shouldConsent) {
+      parts.push('CONSENT=YES+cb.20210720-07-p0.en+FX+410');
+      parts.push('SOCS=CAISHAgBEhJnd3NfMjAyNTAxMDctMF9SQzIaAmFyIAEaBgiA_MC2Bg');
+    }
+    if (safeSearchOff) {
+      parts.push('PREF=f2=8000000&hl=ar');
+    }
+  } else if (h.endsWith('bing.com')) {
+    if (shouldConsent) {
+      parts.push('BCP=AD=1&AL=1&SM=1');
+      parts.push('MSCC=1');
+      parts.push('MUIDB=1');
+      parts.push('_UR=MC=1');
+      parts.push('WLS=C=1');
+      parts.push('SRCHUSR=DOB=20250101&T=1767000000');
+      parts.push(`_EDGE_S=mkt=${bingMkt}&F=1`);
+      parts.push(`_EDGE_CD=u=${bingMkt}`);
+      parts.push('_SS=SID=1');
+    }
+    if (safeSearchOff) {
+      parts.push(`SRCHHPGUSR=ADLT=OFF&NRSLT=20&CW=412&CH=915&BRW=XW&BRH=MT&CC=${bingCc}`);
+      if (!shouldConsent) {
+        parts.push('_SS=SID=1');
+        parts.push('SRCHUSR=DOB=20250101');
+        parts.push(`_EDGE_S=mkt=${bingMkt}&F=1`);
+        parts.push('MUIDB=1');
+      }
+    }
+  } else if (h.endsWith('instagram.com') && shouldConsent) {
+    parts.push('ig_cb=2');
+    parts.push('ig_nrcb=1');
+  } else if (h.endsWith('duckduckgo.com') && safeSearchOff) {
+    parts.push('kp=-2');
+  } else if (h.endsWith('brave.com') && safeSearchOff) {
+    parts.push('safesearch=off');
+    parts.push('useLocation=false');
+  } else if ((h.endsWith('yandex.com') || h.endsWith('yandex.ru')) && safeSearchOff) {
+    parts.push('yp=1999999999.sp.aflt%3A1');
+  }
+
+  if (shouldConsent) {
+    parts.push('OptanonAlertBoxClosed=2026-01-01T00:00:00.000Z');
+    parts.push('cookieconsent_status=allow');
+  }
+
+  return parts.length > 0 ? parts.join('; ') : undefined;
 }
 
 interface NodeHttpResponse {
@@ -1475,6 +1872,23 @@ interface NodeHttpResponse {
   headers: { get: (name: string) => string | null };
   rawSetCookies?: string[];
   arrayBuffer: () => Promise<ArrayBuffer>;
+}
+
+function createDohLookupFn(resolvedIp: string, family: 4 | 6 = 4) {
+  return (
+    _hostname: string,
+    options: number | { all?: boolean } | ((...args: any[]) => void),
+    cb?: (...args: any[]) => void
+  ) => {
+    const callback = typeof options === 'function' ? options : cb;
+    if (!callback) return;
+    const wantAll = typeof options === 'object' && options !== null && options.all === true;
+    if (wantAll) {
+      callback(null, [{ address: resolvedIp, family }]);
+    } else {
+      callback(null, resolvedIp, family);
+    }
+  };
 }
 
 function decompressHttpBody(rawBuf: Buffer, encodingHeader: string, cb: (decoded: Buffer) => void): void {
@@ -1494,10 +1908,10 @@ function decompressHttpBody(rawBuf: Buffer, encodingHeader: string, cb: (decoded
   }
 }
 
-// Fast native HTTP/2 (ALPN h2) client for modern CDNs (Cloudflare/Akamai/Fastly) — cuts tunnel latency & bypasses HTTP/1.1 fingerprinting
+// Fast native HTTP/2 (ALPN h2) client for modern CDNs — supports real DoH-resolved IP socket binding
 function nodeHttp2Fetch(
   targetUrl: string,
-  opts: { headers: Record<string, string>; timeoutMs: number }
+  opts: { headers: Record<string, string>; timeoutMs: number; resolvedIp?: string | null }
 ): Promise<NodeHttpResponse> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
@@ -1530,9 +1944,14 @@ function nodeHttp2Fetch(
     const timer = setTimeout(() => fail(new Error('Upstream HTTP/2 timeout')), opts.timeoutMs);
 
     try {
-      client = http2.connect(parsed.origin, {
+      const connectOpts: http2.SecureClientSessionOptions = {
         settings: { enablePush: false },
-      });
+      };
+      if (opts.resolvedIp && net.isIP(opts.resolvedIp) && !isPrivateIp(opts.resolvedIp)) {
+        const fam: 4 | 6 = net.isIPv6(opts.resolvedIp) ? 6 : 4;
+        (connectOpts as any).lookup = createDohLookupFn(opts.resolvedIp, fam);
+      }
+      client = http2.connect(parsed.origin, connectOpts);
     } catch (err: any) {
       return fail(err instanceof Error ? err : new Error('HTTP/2 connect failed'));
     }
@@ -1604,14 +2023,23 @@ function nodeHttp2Fetch(
   });
 }
 
-// Low-level multi-IP (IPv4 / IPv6) HTTP(S) client supporting real address-family selection and gzip/br/deflate decoding
+// Low-level multi-IP (IPv4 / IPv6) HTTP(S) client supporting real DoH-resolved IP socket binding and gzip/br/deflate decoding
 function nodeHttpFetch(
   targetUrl: string,
-  opts: { method?: string; headers: Record<string, string>; body?: string | Buffer; family?: 4 | 6; timeoutMs: number }
+  opts: {
+    method?: string;
+    headers: Record<string, string>;
+    body?: string | Buffer;
+    family?: 4 | 6;
+    timeoutMs: number;
+    resolvedIp?: string | null;
+  }
 ): Promise<NodeHttpResponse> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
     const mod = parsed.protocol === 'http:' ? http : https;
+    const validDohIp =
+      opts.resolvedIp && net.isIP(opts.resolvedIp) && !isPrivateIp(opts.resolvedIp) ? opts.resolvedIp : null;
     const reqOpts: https.RequestOptions = {
       protocol: parsed.protocol,
       hostname: parsed.hostname,
@@ -1622,12 +2050,19 @@ function nodeHttpFetch(
         ...opts.headers,
         'Accept-Encoding': 'gzip, deflate, br',
       },
-      family: opts.family,
+      family: validDohIp ? (net.isIPv6(validDohIp) ? 6 : 4) : opts.family,
       timeout: opts.timeoutMs,
-      agent: parsed.protocol === 'http:' ? keepAliveHttpAgent : keepAliveHttpsAgent,
+      agent: validDohIp ? false : parsed.protocol === 'http:' ? keepAliveHttpAgent : keepAliveHttpsAgent,
       // Allow large upstream CSP/Link/Set-Cookie headers (e.g. gemini.google.com sends ~30KB, exceeding Node's 16KB default)
       maxHeaderSize: 131072,
     };
+    if (validDohIp) {
+      const fam: 4 | 6 = net.isIPv6(validDohIp) ? 6 : 4;
+      reqOpts.lookup = createDohLookupFn(validDohIp, fam) as any;
+      if (parsed.protocol === 'https:') {
+        reqOpts.servername = parsed.hostname;
+      }
+    }
 
     const req = mod.request(reqOpts, (res) => {
       const chunks: Buffer[] = [];
@@ -1710,6 +2145,15 @@ function unwrapKnownRedirectUrl(rawUrl: string): string {
       const inner = parsed.searchParams.get('url')!;
       if (/^https?:\/\//i.test(inner)) {
         return unwrapKnownRedirectUrl(inner);
+      }
+    }
+
+    // Google / YouTube consent wall redirect: https://consent.google.com/m?continue=https%3A%2F%2F...
+    if ((host.startsWith('consent.google.') || host.startsWith('consent.youtube.')) && parsed.searchParams.get('continue')) {
+      const cont = parsed.searchParams.get('continue')!;
+      if (/^https?:\/\//i.test(cont)) {
+        approveHostCookies(host.includes('youtube') ? 'youtube.com' : 'google.com');
+        return unwrapKnownRedirectUrl(cont);
       }
     }
 
@@ -1907,40 +2351,88 @@ function isAntiBotChallengeHtml(status: number, html: string, finalUrl = ''): bo
   return isBlockedCode && visibleText.length < 250;
 }
 
-function storeCookiesInJar(jar: Map<string, Map<string, string>>, hostname: string, setCookies?: string[]): void {
+function storeCookiesInJar(
+  jar: Map<string, Map<string, string>>,
+  hostname: string,
+  setCookies?: string[],
+  persistStore?: Map<string, Map<string, string>>
+): void {
   if (!setCookies || setCookies.length === 0) return;
-  const host = hostname.toLowerCase();
-  let bucket = jar.get(host);
-  if (!bucket) {
-    bucket = new Map<string, string>();
-    jar.set(host, bucket);
-  }
+  const reqHost = normalizeCookieHost(hostname);
+  if (!reqHost) return;
   for (const raw of setCookies) {
-    const firstPart = raw.split(';')[0]?.trim();
+    const segments = raw.split(';');
+    const firstPart = segments[0]?.trim();
     if (!firstPart) continue;
     const eq = firstPart.indexOf('=');
     if (eq <= 0) continue;
     const name = firstPart.slice(0, eq).trim();
     const val = firstPart.slice(eq + 1).trim();
-    if (name) bucket.set(name, val);
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+
+    // Respect cookie Domain attribute only when it is valid suffix of the responding host (prevents cross-domain injection)
+    let targetHost = reqHost;
+    for (let i = 1; i < segments.length; i++) {
+      const attr = segments[i].trim();
+      const lower = attr.toLowerCase();
+      if (lower.startsWith('domain=')) {
+        const attrHost = normalizeCookieHost(attr.slice(7));
+        if (attrHost && (reqHost === attrHost || reqHost.endsWith(`.${attrHost}`)) && attrHost.includes('.')) {
+          targetHost = attrHost;
+        }
+        break;
+      }
+    }
+
+    const targets = persistStore ? [jar, persistStore] : [jar];
+    for (const store of targets) {
+      const bucket = getOrCreateHostCookieBucket(store, targetHost);
+      if (bucket.size < 50 || bucket.has(name)) {
+        bucket.set(name, val);
+      }
+    }
   }
 }
 
-function getCookieHeaderFromJar(jar: Map<string, Map<string, string>>, hostname: string, baseCookie?: string): string | undefined {
+function getCookieHeaderFromJar(
+  jar: Map<string, Map<string, string>>,
+  hostname: string,
+  baseCookie?: string,
+  persistStore?: Map<string, Map<string, string>>
+): string | undefined {
   const parts: string[] = [];
-  if (baseCookie) parts.push(baseCookie);
-  const host = hostname.toLowerCase();
+  const host = normalizeCookieHost(hostname);
   const seen = new Set<string>();
-  for (const [k, map] of jar.entries()) {
-    if (host === k || host.endsWith(`.${k}`) || k.endsWith(`.${host}`)) {
-      for (const [ck, cv] of map.entries()) {
-        if (!seen.has(ck)) {
-          seen.add(ck);
-          parts.push(`${ck}=${cv}`);
+
+  // Priority 1: actual server-issued cookies for this session (request jar), then persistent host jar
+  const stores = persistStore ? [jar, persistStore] : [jar];
+  for (const store of stores) {
+    for (const [k, map] of store.entries()) {
+      if (host === k || host.endsWith(`.${k}`)) {
+        for (const [ck, cv] of map.entries()) {
+          if (!seen.has(ck)) {
+            seen.add(ck);
+            parts.push(`${ck}=${cv}`);
+          }
         }
       }
     }
   }
+
+  // Priority 2: pre-seeded consent / SafeSearch defaults for cookies not yet stored from server
+  if (baseCookie) {
+    for (const pair of baseCookie.split(';')) {
+      const trimmed = pair.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const ck = trimmed.slice(0, eq).trim();
+      if (ck && !seen.has(ck)) {
+        seen.add(ck);
+        parts.push(trimmed);
+      }
+    }
+  }
+
   return parts.length > 0 ? parts.join('; ') : undefined;
 }
 
@@ -1981,18 +2473,34 @@ function raceFirstGoodResponse<T>(
   });
 }
 
-// Safely follow redirects up to 7 hops with SSRF validation, SafeSearch OFF cookies, cookie jar persistence,
+// Safely follow redirects up to 7 hops with SSRF validation, persistent host cookies, auto-consent,
 // native HTTP/2 primary transport, and parallel IPv4/IPv6 + multi-browser route racing
 async function safeFetchExternal(
   startUrl: string,
   timeoutMs = 10000,
   lang: string = 'auto',
   viewMode: 'desktop' | 'mobile' = 'desktop',
-  options?: { safeSearchOff?: boolean; route?: ConnectionRouteId }
+  options?: {
+    safeSearchOff?: boolean;
+    route?: ConnectionRouteId;
+    autoAcceptCookies?: boolean;
+    method?: string;
+    body?: string | Buffer;
+    contentType?: string;
+    doh?: DohProviderId;
+    region?: string;
+  }
 ): Promise<{ response: NodeHttpResponse; finalUrl: string }> {
   const safeSearchOff = options?.safeSearchOff !== false;
   const route: ConnectionRouteId = options?.route || 'auto';
-  let currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(startUrl), safeSearchOff);
+  const autoAcceptCookies = options?.autoAcceptCookies !== false;
+  const effectiveDoh: DohProviderId =
+    options?.doh ?? (vpnSession.connected ? vpnSession.dohProvider : 'system');
+  const effectiveRegion = options?.region ?? (vpnSession.connected ? vpnSession.region : 'auto');
+  let currentMethod = (options?.method || 'GET').toUpperCase();
+  let currentBody = options?.body;
+  let currentContentType = options?.contentType;
+  let currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(startUrl), safeSearchOff, effectiveRegion);
   const acceptLang = getAcceptLanguageHeader(lang);
   const cookieJar = new Map<string, Map<string, string>>();
 
@@ -2028,10 +2536,28 @@ async function safeFetchExternal(
         ];
 
   for (let hop = 0; hop < 7; hop++) {
-    currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(currentUrl), safeSearchOff);
-    const validated = await validateExternalUrl(currentUrl);
-    if (!validated) {
+    currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(currentUrl), safeSearchOff, effectiveRegion);
+    const validatedTarget = await resolveValidatedExternalTarget(currentUrl, effectiveDoh);
+    if (!validatedTarget) {
       throw new Error('تم حظر هذا العنوان لأسباب أمنية (نطاق محلي أو غير مسموح به)');
+    }
+    const validated = validatedTarget.url;
+    // Use DoH-resolved public IP directly on sockets when IPv6 route isn't specifically forcing v6
+    const dohResolvedIp =
+      effectiveDoh !== 'system' && route !== 'ipv6' && validatedTarget.dohInfo?.ip
+        ? validatedTarget.dohInfo.ip
+        : null;
+
+    let hopAcceptLang = acceptLang;
+    if (
+      validated.hostname.toLowerCase().endsWith('bing.com') &&
+      safeSearchOff &&
+      (!effectiveRegion || effectiveRegion === 'auto')
+    ) {
+      const qTxt = validated.searchParams.get('q') || '';
+      if (!/[\u0600-\u06FF]/.test(qTxt)) {
+        hopAcceptLang = 'en-GB,en;q=0.95';
+      }
     }
 
     const doFetch = async (
@@ -2047,7 +2573,7 @@ async function safeFetchExternal(
       const headers: Record<string, string> = {
         'User-Agent': ua,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': acceptLang,
+        'Accept-Language': hopAcceptLang,
         'Upgrade-Insecure-Requests': '1',
         'Cache-Control': 'no-cache',
         'Sec-Fetch-Dest': 'document',
@@ -2055,26 +2581,56 @@ async function safeFetchExternal(
         'Sec-Fetch-Site': 'none',
         'Sec-Fetch-User': '?1',
       };
-      const baseCookie = buildUnrestrictedCookies(validated.hostname, safeSearchOff);
-      const cookieHeader = getCookieHeaderFromJar(cookieJar, validated.hostname, baseCookie);
+      if (currentMethod === 'POST') {
+        if (currentContentType) {
+          headers['Content-Type'] = currentContentType;
+        }
+        if (currentBody !== undefined) {
+          const bodyLen = Buffer.isBuffer(currentBody) ? currentBody.byteLength : Buffer.byteLength(currentBody);
+          headers['Content-Length'] = String(bodyLen);
+        }
+        headers.Origin = validated.origin;
+        headers.Referer = validated.toString();
+      }
+      const hostApproved = autoAcceptCookies || isHostCookieApproved(validated.hostname);
+      const baseCookie = buildUnrestrictedCookies(validated.hostname, safeSearchOff, hostApproved, effectiveRegion);
+      const cookieHeader = getCookieHeaderFromJar(cookieJar, validated.hostname, baseCookie, PERSISTENT_HOST_COOKIES);
       if (cookieHeader) {
         headers.Cookie = cookieHeader;
       }
-      if (attempt.useH2 && validated.protocol === 'https:') {
+      const boundIp = attempt.family === 6 ? null : dohResolvedIp;
+      if (currentMethod === 'GET' && attempt.useH2 && validated.protocol === 'https:') {
         try {
           return await nodeHttp2Fetch(validated.toString(), {
             headers,
             timeoutMs: perAttemptMs,
+            resolvedIp: boundIp,
           });
         } catch {
           // Seamless fallback to HTTP/1.1 if server rejects HTTP/2 ALPN or stream
         }
       }
-      return await nodeHttpFetch(validated.toString(), {
-        headers,
-        family: attempt.family,
-        timeoutMs: perAttemptMs,
-      });
+      try {
+        return await nodeHttpFetch(validated.toString(), {
+          method: currentMethod,
+          headers,
+          body: currentBody,
+          family: attempt.family,
+          timeoutMs: perAttemptMs,
+          resolvedIp: boundIp,
+        });
+      } catch (err) {
+        if (boundIp) {
+          return await nodeHttpFetch(validated.toString(), {
+            method: currentMethod,
+            headers,
+            body: currentBody,
+            family: attempt.family,
+            timeoutMs: perAttemptMs,
+          });
+        }
+        throw err;
+      }
     };
 
     const primaryTimeout = Math.min(timeoutMs, 5000);
@@ -2082,7 +2638,17 @@ async function safeFetchExternal(
     const isWiki = validated.hostname.endsWith('wikipedia.org') || validated.hostname.endsWith('wikimedia.org');
 
     const needsRotate = (r: NodeHttpResponse) => {
-      if (r.status === 403 || r.status === 406 || r.status === 429 || r.status === 202 || r.status === 503) return true;
+      if (
+        r.status === 403 ||
+        r.status === 406 ||
+        r.status === 429 ||
+        r.status === 202 ||
+        r.status === 451 ||
+        r.status === 502 ||
+        r.status === 503 ||
+        r.status === 504 ||
+        (r.status >= 520 && r.status <= 526)
+      ) return true;
       const loc = r.headers.get('location') || '';
       if (/google\.[^/]+\/sorry\/|yandex\.[^/]+\/showcaptcha/i.test(loc)) return true;
       return false;
@@ -2095,8 +2661,8 @@ async function safeFetchExternal(
       response = null;
     }
 
-    // Parallel route racing when primary attempt fails or returns a restricted status
-    if ((!response || (!isWiki && needsRotate(response))) && attemptProfiles.length > 1) {
+    // Parallel route racing when primary GET attempt fails or returns a restricted status
+    if (currentMethod === 'GET' && (!response || (!isWiki && needsRotate(response))) && attemptProfiles.length > 1) {
       const raced = await raceFirstGoodResponse(
         attemptProfiles.slice(1).map((p) => doFetch(p, retryTimeout)),
         (r) => r.ok || (!needsRotate(r) && r.status >= 300 && r.status < 400)
@@ -2110,7 +2676,13 @@ async function safeFetchExternal(
       throw new Error('تعذر الاتصال بالموقع عبر مسارات النفق المتاحة');
     }
 
-    storeCookiesInJar(cookieJar, validated.hostname, response.rawSetCookies);
+    recordVpnTunnelActivity(
+      validated.hostname,
+      validatedTarget.dohInfo?.ip || validatedTarget.resolvedIp,
+      validatedTarget.dohInfo?.serverNameAr
+    );
+
+    storeCookiesInJar(cookieJar, validated.hostname, response.rawSetCookies, PERSISTENT_HOST_COOKIES);
 
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
@@ -2123,7 +2695,27 @@ async function safeFetchExternal(
       ) {
         return { response, finalUrl: resolvedLoc };
       }
-      currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(resolvedLoc), safeSearchOff);
+      // Automatically bypass Google/YouTube consent wall redirects when consent cookies are approved
+      if (
+        (autoAcceptCookies || isHostCookieApproved(validated.hostname)) &&
+        /consent\.(?:google|youtube)\./i.test(resolvedLoc)
+      ) {
+        const contParam = new URL(resolvedLoc).searchParams.get('continue');
+        if (contParam && /^https?:\/\//i.test(contParam)) {
+          approveHostCookies(resolvedLoc.includes('youtube') ? 'youtube.com' : 'google.com');
+          currentMethod = 'GET';
+          currentBody = undefined;
+          currentContentType = undefined;
+          currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(contParam), safeSearchOff, effectiveRegion);
+          continue;
+        }
+      }
+      if (response.status === 301 || response.status === 302 || response.status === 303) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        currentContentType = undefined;
+      }
+      currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(resolvedLoc), safeSearchOff, effectiveRegion);
       continue;
     }
 
@@ -2144,7 +2736,8 @@ function rewriteHtmlForGateway(
   darkMode = true,
   dohProvider: DohProviderId = 'auto',
   region = 'auto',
-  proxyOrigin = ''
+  proxyOrigin = '',
+  autoAcceptCookies = true
 ): string {
   const safeBase = escapeHtml(finalUrl);
   const normalizedProxyOrigin = (proxyOrigin || '').replace(/\/+$/, '');
@@ -2313,6 +2906,140 @@ textarea.gLFyf, input.gLFyf {
   padding: 8px 10px !important;
   font-size: 13px !important;
 }
+/* Suppress Bing/Microsoft & common GDPR cookie consent overlays blocking the search box */
+#bnp_container, #bnp_cookie_banner, #bnp_overlay, #bnp_ttc_div, #bnp_btn_accept, #bnp_btn_reject,
+.bnp_banner, .bnp_hfly_cta, [id^="bnp_"], [class^="bnp_"], .msccBannerV2, #msccBannerV2, .b_cookie_banner,
+#onetrust-consent-sdk, #onetrust-banner-sdk, #CybotCookiebotDialog, .fc-consent-root, #qc-cmp2-container, [data-alaghalab-dismissed="1"] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  max-width: 0 !important;
+  overflow: hidden !important;
+  z-index: -1 !important;
+}
+/* Clean Bing mobile viewport, search window & high-contrast search input */
+.hp_body, .hp_cont, #hp_container, .sbox_wrapper, #b_header, #b_content, #b_results, .b_scopebar {
+  max-width: 100vw !important;
+  box-sizing: border-box !important;
+}
+#b_header {
+  width: 100% !important;
+  overflow: visible !important;
+}
+#sw_as {
+  z-index: 9999 !important;
+}
+/* Ensure login, signup, & voice/video chat modal dialogs stay interactive, visible, and within viewport */
+[role="dialog"], [aria-modal="true"], dialog[open] {
+  max-width: min(96vw, 680px) !important;
+  max-height: 94vh !important;
+  overflow-y: auto !important;
+  box-sizing: border-box !important;
+}
+#sb_form, .b_searchboxForm, .sbox {
+  display: flex !important;
+  align-items: center !important;
+  width: min(640px, calc(100vw - 24px)) !important;
+  max-width: calc(100vw - 24px) !important;
+  min-height: 48px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding: 2px 10px !important;
+  box-sizing: border-box !important;
+  border-radius: 24px !important;
+  overflow: visible !important;
+  gap: 6px !important;
+}
+#sb_form .b_searchboxForm, .sbox #sb_form {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+#sb_form_q, .b_searchbox, input.b_searchbox, textarea.b_searchbox,
+#sb_form_q:focus, .b_searchbox:focus {
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 44px !important;
+  height: 44px !important;
+  padding: 8px 10px !important;
+  margin: 0 !important;
+  font-size: 16px !important;
+  line-height: 1.4 !important;
+  color: #111111 !important;
+  -webkit-text-fill-color: #111111 !important;
+  caret-color: #1a73e8 !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  opacity: 1 !important;
+  box-shadow: none !important;
+  border: none !important;
+  outline: none !important;
+  unicode-bidi: plaintext !important;
+}
+#sb_form_q::placeholder, .b_searchbox::placeholder {
+  color: #6b7280 !important;
+  -webkit-text-fill-color: #6b7280 !important;
+  opacity: 1 !important;
+}
+#sb_form_go, #search_icon, .search.icon.tooltip, #sb_clt, #b_mic, .mic_cont {
+  flex: 0 0 auto !important;
+}
+.b_searchboxForm .b_searchboxSubmit, #sb_form_go {
+  min-width: 36px !important;
+  min-height: 36px !important;
+}
+#b_results {
+  padding-left: 10px !important;
+  padding-right: 10px !important;
+}
+.b_algo, .b_ans, .b_topborder {
+  max-width: 100% !important;
+  overflow-wrap: anywhere !important;
+}
+/* Strictly preserve crisp, vivid, unblurred images and videos in BOTH light and dark modes */
+img, video, picture, source, canvas, figure, figure img, a img, [role="img"], video::-webkit-media-controls {
+  filter: none !important;
+  -webkit-filter: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  opacity: 1 !important;
+  mix-blend-mode: normal !important;
+}
+[class*="blur"], [class*="blurred"], [class*="nsfw"], [class*="sensitive"], [class*="spoiler"],
+[class*="censor"], [class*="dim"], [data-blur], [style*="blur("] {
+  filter: none !important;
+  -webkit-filter: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+[class*="blur"] img, [class*="blur"] video,
+[class*="blurred"] img, [class*="blurred"] video,
+[class*="nsfw"] img, [class*="nsfw"] video,
+[class*="sensitive"] img, [class*="sensitive"] video,
+[class*="spoiler"] img, [class*="spoiler"] video,
+[class*="censor"] img, [class*="censor"] video,
+[data-blur] img, [data-blur] video,
+[style*="blur("] img, [style*="blur("] video {
+  filter: none !important;
+  -webkit-filter: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+.nsfw-overlay, .blur-overlay, .sensitive-overlay, .spoiler-overlay, .censor-overlay, [class*="blur-mask"], [class*="nsfw-mask"] {
+  display: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
 `;
   const darkModeCss = `
 html, body {
@@ -2355,11 +3082,19 @@ div[role="main"], div[id*="content"], div[id*="main"], div[class*="content"], di
 h1, h2, h3, h4, h5, h6 {
   color: #f8fafc !important;
 }
-article, main, section, p, li, dt, dd, blockquote, td, th, figcaption, [class*="review"], [class*="desc"], [class*="summary"], [class*="text"] {
+body, div, article, main, section, p, li, dt, dd, blockquote, td, th, figcaption, [class*="review"], [class*="desc"], [class*="summary"], [class*="text"] {
   color: #e2e8f0 !important;
 }
 span, label, legend, strong, em, b, i, small, caption {
   color: inherit;
+}
+[role="alert"], [aria-live="assertive"], [class*="error-banner"], [class*="alert-danger"] {
+  background-color: #450a0a !important;
+  color: #fecaca !important;
+  border-color: #dc2626 !important;
+}
+[role="alert"] *, [aria-live="assertive"] * {
+  color: #fecaca !important;
 }
 a, a:visited, a span, .result h4 a {
   color: #7dd3fc !important;
@@ -2497,6 +3232,50 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
 .eQtdDf:hover, a.eQtdDf:hover, .KxwPGc a:hover, .fbar a:hover {
   color: #7dd3fc !important;
 }
+/* Dedicated Bing search box dark-mode normalization */
+#sb_form, .b_searchboxForm, .sbox {
+  background-color: #1e293b !important;
+  border: 1px solid #334155 !important;
+  color: #f8fafc !important;
+}
+#sb_form:focus-within, .b_searchboxForm:focus-within, .sbox:focus-within {
+  border-color: #38bdf8 !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22) !important;
+}
+#sb_form_q, .b_searchbox, input.b_searchbox, textarea.b_searchbox,
+#sb_form_q:focus, .b_searchbox:focus {
+  color: #f8fafc !important;
+  -webkit-text-fill-color: #f8fafc !important;
+  caret-color: #38bdf8 !important;
+  background-color: transparent !important;
+  opacity: 1 !important;
+}
+#sb_form_q::placeholder, .b_searchbox::placeholder {
+  color: #94a3b8 !important;
+  -webkit-text-fill-color: #94a3b8 !important;
+  opacity: 1 !important;
+}
+#sb_form svg, #sb_form svg path, .b_searchboxForm svg, .b_searchboxForm svg path,
+.sbox svg, .sbox svg path, #b_header svg, #b_header svg path, .b_icon {
+  fill: #e2e8f0 !important;
+  stroke: #e2e8f0 !important;
+  color: #e2e8f0 !important;
+}
+#sb_form_go, #search_icon, .search.icon.tooltip, #sb_clt, #b_mic, .mic_cont, .b_searchboxSubmit {
+  background: transparent !important;
+  background-color: transparent !important;
+  color: #e2e8f0 !important;
+  opacity: 1 !important;
+}
+#b_content {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  padding-left: 12px !important;
+  padding-right: 12px !important;
+  box-sizing: border-box !important;
+}
 `;
   const layoutStyleTag = `<style id="alaghalab-layout-fix">${layoutFixCss}</style>`;
   const darkStyleTag = `<style id="alaghalab-dark-style"${darkMode ? '' : ' media="not all"'}>${darkModeCss}</style>`;
@@ -2509,6 +3288,7 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
   var MEDIA_QS = ${JSON.stringify(mediaSuffix)};
   var VIEW_MODE = ${JSON.stringify(viewMode)};
   var SAFE_SEARCH_OFF = ${JSON.stringify(safeSearchOff)};
+  var COOKIE_AUTO_ACCEPT = ${JSON.stringify(autoAcceptCookies)};
   var TRANSLATE_ACTIVE = ${JSON.stringify(autoTranslateAr)};
   var ARABIC_RE = /[\\u0600-\\u06FF]/;
   var ORIG_TEXT_MAP = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
@@ -2839,31 +3619,113 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
     }
   }
 
-  // Intercept window.fetch & XMLHttpRequest so site video players (.m3u8 / API configs) work across origins & respect manual blacklist
+  // Intercept window.fetch, navigator.sendBeacon & XMLHttpRequest so site video players (.m3u8), CMP consent, SPA auth modals & chat APIs work seamlessly across origins
+  var XHR_BLOCKED_REQ_HEADERS = {
+    'host': 1, 'origin': 1, 'referer': 1, 'cookie': 1, 'connection': 1,
+    'content-length': 1, 'accept-encoding': 1, 'user-agent': 1, 'sec-fetch-site': 1,
+    'sec-fetch-mode': 1, 'sec-fetch-dest': 1
+  };
+  function buildXhrRelayUrl(absTarget) {
+    return PROXY_ORIGIN + '/api/xhr?url=' + encodeURIComponent(absTarget) + (GATEWAY_QS.indexOf('unlock=1') !== -1 ? '&unlock=1' : '') + '&ref=' + encodeURIComponent(BASE_URL);
+  }
+  function sanitizeFetchHeaders(rawHeaders) {
+    if (!rawHeaders) return undefined;
+    var clean = {};
+    try {
+      if (typeof Headers !== 'undefined' && rawHeaders instanceof Headers) {
+        rawHeaders.forEach(function(val, key) {
+          var lk = String(key || '').toLowerCase();
+          if (lk && !XHR_BLOCKED_REQ_HEADERS[lk]) clean[key] = val;
+        });
+        return clean;
+      }
+      if (Array.isArray(rawHeaders)) {
+        for (var i = 0; i < rawHeaders.length; i++) {
+          var pair = rawHeaders[i];
+          if (Array.isArray(pair) && pair.length >= 2) {
+            var lk2 = String(pair[0] || '').toLowerCase();
+            if (lk2 && !XHR_BLOCKED_REQ_HEADERS[lk2]) clean[pair[0]] = pair[1];
+          }
+        }
+        return clean;
+      }
+      if (typeof rawHeaders === 'object') {
+        var keys = Object.keys(rawHeaders);
+        for (var k = 0; k < keys.length; k++) {
+          var keyName = keys[k];
+          var lk3 = String(keyName || '').toLowerCase();
+          if (lk3 && !XHR_BLOCKED_REQ_HEADERS[lk3]) clean[keyName] = rawHeaders[keyName];
+        }
+        return clean;
+      }
+    } catch (e) {}
+    return undefined;
+  }
   try {
     if (typeof window.fetch === 'function') {
       var origFetch = window.fetch.bind(window);
       window.fetch = function(input, init) {
         try {
-          var reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+          var isReqObj = typeof Request !== 'undefined' && input instanceof Request;
+          var reqUrl = typeof input === 'string'
+            ? input
+            : (typeof URL !== 'undefined' && input instanceof URL)
+            ? input.href
+            : (input && input.url ? input.url : '');
           if (reqUrl && reqUrl.indexOf('data:') !== 0 && reqUrl.indexOf('blob:') !== 0 && !isAlreadyProxied(reqUrl)) {
             var absFetch = unwrapUrl(reqUrl);
             if (absFetch && /^https?:\\/\\//i.test(absFetch)) {
               if (matchesBlacklistedUrl(absFetch)) {
                 return Promise.reject(new Error('Blocked by Alaghalab Blacklist'));
               }
-              var proxiedXhr = PROXY_ORIGIN + '/api/xhr?url=' + encodeURIComponent(absFetch) + (GATEWAY_QS.indexOf('unlock=1') !== -1 ? '&unlock=1' : '') + '&ref=' + encodeURIComponent(BASE_URL);
-              if (typeof input === 'string') {
-                return origFetch(proxiedXhr, init);
+              var proxiedXhr = buildXhrRelayUrl(absFetch);
+              var nextInit = init ? Object.assign({}, init) : {};
+              if (isReqObj) {
+                if (!nextInit.method && input.method) nextInit.method = input.method;
+                if (!nextInit.headers && input.headers) nextInit.headers = input.headers;
+                if (nextInit.headers) nextInit.headers = sanitizeFetchHeaders(nextInit.headers);
+                delete nextInit.integrity;
+                delete nextInit.mode;
+                if (nextInit.body === undefined && input.method && input.method !== 'GET' && input.method !== 'HEAD') {
+                  try {
+                    return input.clone().arrayBuffer().then(function(ab) {
+                      if (ab && ab.byteLength > 0) nextInit.body = ab;
+                      return origFetch(proxiedXhr, nextInit);
+                    }).catch(function() {
+                      return origFetch(proxiedXhr, nextInit);
+                    });
+                  } catch (cloneErr) {}
+                }
+              } else {
+                if (nextInit.headers) nextInit.headers = sanitizeFetchHeaders(nextInit.headers);
+                delete nextInit.integrity;
+                delete nextInit.mode;
               }
+              return origFetch(proxiedXhr, nextInit);
             }
           }
         } catch (e) {}
         return origFetch(input, init);
       };
     }
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      var origSendBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function(url, data) {
+        try {
+          if (typeof url === 'string' && url && !isAlreadyProxied(url)) {
+            var absBeacon = unwrapUrl(url);
+            if (absBeacon && /^https?:\\/\\//i.test(absBeacon)) {
+              if (matchesBlacklistedUrl(absBeacon)) return true;
+              return origSendBeacon(buildXhrRelayUrl(absBeacon), data);
+            }
+          }
+        } catch (e) {}
+        return origSendBeacon(url, data);
+      };
+    }
     if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
       var origXhrOpen = XMLHttpRequest.prototype.open;
+      var origXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
       XMLHttpRequest.prototype.open = function(method, url) {
         var args = Array.prototype.slice.call(arguments);
         try {
@@ -2873,13 +3735,21 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
               if (matchesBlacklistedUrl(absXhr)) {
                 args[1] = 'data:text/plain,blocked';
               } else {
-                args[1] = PROXY_ORIGIN + '/api/xhr?url=' + encodeURIComponent(absXhr) + '&ref=' + encodeURIComponent(BASE_URL);
+                args[1] = buildXhrRelayUrl(absXhr);
               }
             }
           }
         } catch (e) {}
         return origXhrOpen.apply(this, args);
       };
+      if (origXhrSetHeader) {
+        XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+          try {
+            if (name && XHR_BLOCKED_REQ_HEADERS[String(name).toLowerCase()]) return;
+            return origXhrSetHeader.call(this, name, value);
+          } catch (e) {}
+        };
+      }
     }
   } catch (e) {}
 
@@ -3086,6 +3956,21 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
       applyManualAdBlacklist();
     } else if (d.type === 'alaghalab-ad-picker') {
       setAdPickerActive(Boolean(d.active));
+    } else if (d.type === 'alaghalab-popup-closed' && d.popupId) {
+      try {
+        var stub = OPEN_POPUP_STUBS[d.popupId];
+        if (stub) stub.closed = true;
+      } catch (e) {}
+    } else if (d.type === 'alaghalab-popup-relay-message') {
+      try {
+        var evObj = new MessageEvent('message', { data: d.payload, origin: d.origin || BASE_URL });
+        window.dispatchEvent(evObj);
+      } catch (e) {}
+    } else if (d.type === 'alaghalab-dismiss-overlays') {
+      var closedCount = typeof dismissBlockingOverlaysNow === 'function' ? dismissBlockingOverlaysNow() : 0;
+      try {
+        window.parent.postMessage({ type: 'alaghalab-overlays-dismissed', count: closedCount }, '*');
+      } catch (e) {}
     } else if (d.type === 'alaghalab-find' && typeof d.query === 'string') {
       var fq = d.query.trim();
       var found = false;
@@ -3689,34 +4574,181 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
     }
   }
 
-  // Override window.open so popups open inside the gateway window instead of breaking out
+  // Prevent proxied websites from showing native "Leave site?" dialogs or breaking out of the frame
   try {
-    window.open = function(u) {
-      if (typeof u === 'string' && u) navigateInsideGateway(u, false);
-      return null;
+    window.onbeforeunload = null;
+    Object.defineProperty(window, 'onbeforeunload', {
+      configurable: true,
+      get: function() { return null; },
+      set: function() {}
+    });
+  } catch (e) {}
+
+  // Override window.open so popups open as stable in-app modal dialogs instead of returning null or hijacking the parent page
+  var OPEN_POPUP_STUBS = Object.create(null);
+  function makeSafePopupHandle(popupId, initialUrl, winName) {
+    var curUrl = initialUrl || 'about:blank';
+    var docObj = {
+      open: function() { return docObj; },
+      write: function(markup) {
+        try {
+          window.parent.postMessage({
+            type: 'alaghalab-open-popup',
+            popupId: popupId,
+            html: String(markup || ''),
+            url: curUrl && curUrl !== 'about:blank' ? curUrl : BASE_URL,
+            title: winName || document.title || ''
+          }, '*');
+        } catch (e) {}
+      },
+      writeln: function(markup) { docObj.write(markup); },
+      close: function() {}
+    };
+    var locObj = {
+      get href() { return curUrl; },
+      set href(val) {
+        var next = unwrapUrl(String(val || ''));
+        if (next && /^https?:\\/\\//i.test(next)) {
+          curUrl = next;
+          try {
+            window.parent.postMessage({
+              type: 'alaghalab-open-popup',
+              popupId: popupId,
+              url: next,
+              title: winName || document.title || ''
+            }, '*');
+          } catch (e) {}
+        }
+      },
+      assign: function(val) { locObj.href = val; },
+      replace: function(val) { locObj.href = val; }
+    };
+    var stub = {
+      closed: false,
+      name: winName || '',
+      focus: function() {},
+      blur: function() {},
+      close: function() {
+        stub.closed = true;
+        try { window.parent.postMessage({ type: 'alaghalab-close-popup', popupId: popupId }, '*'); } catch (e) {}
+      },
+      postMessage: function(msg, targetOrigin) {
+        try {
+          window.parent.postMessage({
+            type: 'alaghalab-popup-send-message',
+            popupId: popupId,
+            payload: msg,
+            targetOrigin: targetOrigin || '*'
+          }, '*');
+        } catch (e) {}
+      },
+      location: locObj,
+      document: docObj,
+      opener: window
+    };
+    OPEN_POPUP_STUBS[popupId] = stub;
+    return stub;
+  }
+
+  try {
+    var curParamsForPopup = new URLSearchParams(window.location.search || '');
+    var MY_POPUP_ID = curParamsForPopup.get('popupId') || '';
+    if (MY_POPUP_ID && (!window.opener || window.opener === window)) {
+      window.opener = {
+        closed: false,
+        postMessage: function(msg, targetOrigin) {
+          try {
+            window.parent.postMessage({
+              type: 'alaghalab-popup-opener-message',
+              popupId: MY_POPUP_ID,
+              payload: msg,
+              origin: BASE_URL,
+              targetOrigin: targetOrigin || '*'
+            }, '*');
+          } catch (e) {}
+        },
+        focus: function() {},
+        location: { href: BASE_URL }
+      };
+      var origWinClose = typeof window.close === 'function' ? window.close.bind(window) : null;
+      window.close = function() {
+        try { window.parent.postMessage({ type: 'alaghalab-close-popup', popupId: MY_POPUP_ID }, '*'); } catch (e) {}
+        if (origWinClose) { try { origWinClose(); } catch (e) {} }
+      };
+    }
+  } catch (e) {}
+
+  try {
+    window.open = function(u, name, specs) {
+      var popupId = 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      var rawStr = typeof u === 'string' ? u.trim() : '';
+      var isBlank = !rawStr || /^(about:blank|javascript:|#)/i.test(rawStr);
+      var absPopup = !isBlank ? unwrapUrl(rawStr) : '';
+      if (absPopup && /^https?:\\/\\//i.test(absPopup)) {
+        try {
+          window.parent.postMessage({
+            type: 'alaghalab-open-popup',
+            popupId: popupId,
+            url: absPopup,
+            title: typeof name === 'string' && name && name !== '_blank' ? name : (document.title || ''),
+            specs: typeof specs === 'string' ? specs : ''
+          }, '*');
+        } catch (e) {}
+        return makeSafePopupHandle(popupId, absPopup, name);
+      }
+      return makeSafePopupHandle(popupId, 'about:blank', name);
     };
   } catch (e) {}
 
-  // Neutralize history.pushState/replaceState cross-origin SecurityError caused by <base href>
+  // Keep history.pushState/replaceState SPA route transitions intact without cross-origin SecurityError or iframe reload
   try {
     var origPush = history.pushState.bind(history);
     var origReplace = history.replaceState.bind(history);
-    history.pushState = function(state, title, url) {
-      try { return origPush(state, title, url ? undefined : url); } catch (e) {}
-    };
-    history.replaceState = function(state, title, url) {
-      try { return origReplace(state, title, url ? undefined : url); } catch (e) {}
-    };
+    function syncSpaHistoryUrl(rawNextUrl, fn) {
+      return function(state, title, url) {
+        try {
+          if (url === undefined || url === null || url === '') {
+            return fn(state, title);
+          }
+          var strUrl = String(url);
+          if (strUrl.charAt(0) === '#') {
+            var baseNoHash = BASE_URL.split('#')[0];
+            BASE_URL = baseNoHash + strUrl;
+            try { window.parent.postMessage({ type: 'alaghalab-spa-url', url: BASE_URL, title: document.title || '' }, '*'); } catch (pmErr) {}
+            return fn(state, title, strUrl);
+          }
+          var absNext = unwrapUrl(strUrl);
+          if (absNext && /^https?:\\/\\//i.test(absNext)) {
+            BASE_URL = absNext;
+            try { BASE_HOST = new URL(BASE_URL).hostname.toLowerCase(); } catch (hErr) {}
+            try { window.parent.postMessage({ type: 'alaghalab-spa-url', url: BASE_URL, title: document.title || '' }, '*'); } catch (pmErr) {}
+            var uParsed = new URL(absNext);
+            var hashSuffix = uParsed.hash || '';
+            var withoutHash = absNext.split('#')[0];
+            return fn(state, title, toProxyUrl(withoutHash) + hashSuffix);
+          }
+          return fn(state, title, undefined);
+        } catch (e) {
+          try { return fn(state, title); } catch (e2) {}
+        }
+      };
+    }
+    history.pushState = syncSpaHistoryUrl(origPush, origPush);
+    history.replaceState = syncSpaHistoryUrl(origReplace, origReplace);
   } catch (e) {}
 
-  // Intercept Chromium Navigation API (catches location.href/assign/replace/script redirects!)
+  // Intercept Chromium Navigation API (ignores SPA push/replace & same-document hash changes so modals stay open!)
   try {
     if (window.navigation && typeof window.navigation.addEventListener === 'function') {
       window.navigation.addEventListener('navigate', function(e) {
         if (!e.destination || !e.destination.url) return;
         if (!e.cancelable || e.hashChange || e.downloadRequest) return;
+        if (e.navigationType === 'push' && e.destination.sameDocument) return;
         var dest = e.destination.url;
         if (isAlreadyProxied(dest)) return;
+        var destBase = dest.split('#')[0];
+        var curBase = BASE_URL.split('#')[0];
+        if (destBase === curBase) return;
         if (/httpservice\\/retry\\/enablejs/i.test(dest)) {
           e.preventDefault();
           return;
@@ -3785,12 +4817,13 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
   }
   window.addEventListener('resize', fitDesktopViewportIfNeeded);
 
-  // Intercept ALL anchor clicks to keep navigation inside the web engine window (unless ad-picker handles click)
+  // Intercept fallback anchor clicks in BUBBLE phase AFTER React/SPA handlers so login/signup/chat modals open cleanly without navigating away
   document.addEventListener('click', function(e) {
-    if (AD_PICKER_ACTIVE) return;
+    if (AD_PICKER_ACTIVE || e.defaultPrevented) return;
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a) return;
-    var href = a.getAttribute('href') || '';
+    var href = (a.getAttribute('href') || '').trim();
     if (!href || href.charAt(0) === '#' || /^javascript:/i.test(href) || /^mailto:/i.test(href) || /^tel:/i.test(href)) return;
     var abs = unwrapUrl(href);
     if (abs && /^https?:\\/\\//i.test(abs)) {
@@ -3799,39 +4832,477 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
         e.stopPropagation();
         return;
       }
+      // Same-document hash jumps should not reload the iframe
+      var absBase = abs.split('#')[0];
+      var curBase = BASE_URL.split('#')[0];
+      if (absBase === curBase && abs.indexOf('#') !== -1) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
+      try { a.removeAttribute('target'); } catch (tErr) {}
       navigateInsideGateway(abs, false);
     }
-  }, true);
+  }, false);
 
-  // Intercept GET forms (e.g., search boxes inside Bing/Google/Yandex/Wikipedia) & keep SafeSearch=OFF
+  // Intercept GET and POST forms so searches & consent/session forms stay inside gateway and persist cookies
   document.addEventListener('submit', function(e) {
     var form = e.target;
-    if (!form || form.tagName !== 'FORM') return;
+    if (!form || form.tagName !== 'FORM' || e.defaultPrevented) return;
+    if (form.getAttribute('data-alaghalab-proxied-form') === '1') return;
     var method = (form.getAttribute('method') || 'get').toLowerCase();
-    if (method !== 'get') return;
     var action = form.getAttribute('action') || BASE_URL;
+    if (isAlreadyProxied(action)) return;
     var target = unwrapUrl(action);
     if (!target || !/^https?:\\/\\//i.test(target)) return;
     try {
       var u = new URL(target);
       var fd = new FormData(form);
-      fd.forEach(function(val, key) {
-        if (typeof val === 'string') u.searchParams.append(key, val);
-      });
-      if (SAFE_SEARCH_OFF) {
-        var h = u.hostname.toLowerCase();
-        if (h.indexOf('bing.com') !== -1) u.searchParams.set('adlt', 'off');
-        else if (h.indexOf('duckduckgo.com') !== -1) u.searchParams.set('kp', '-2');
-        else if (h.indexOf('google.com') !== -1) u.searchParams.set('safe', 'off');
-        else if (h.indexOf('yandex.') !== -1) u.searchParams.set('fyandex', '0');
+      if (e.submitter && e.submitter.name) {
+        try { fd.append(e.submitter.name, e.submitter.value || ''); } catch (subErr) {}
       }
-      e.preventDefault();
-      e.stopPropagation();
-      navigateInsideGateway(u.toString(), false);
+      if (method === 'get') {
+        var replacedKeys = Object.create(null);
+        fd.forEach(function(val, key) {
+          if (typeof val !== 'string') return;
+          if (!replacedKeys[key]) {
+            replacedKeys[key] = 1;
+            u.searchParams.set(key, val);
+          } else {
+            u.searchParams.append(key, val);
+          }
+        });
+        if (SAFE_SEARCH_OFF) {
+          var h = u.hostname.toLowerCase();
+          if (h.indexOf('bing.com') !== -1) {
+            u.searchParams.set('adlt', 'off');
+            var qForm = (u.searchParams.get('q') || '').trim();
+            var qFormAr = /[\u0600-\u06FF]/.test(qForm);
+            var curMkt = (u.searchParams.get('mkt') || '').toLowerCase();
+            var curCc = (u.searchParams.get('cc') || '').toLowerCase();
+            var curLang = (u.searchParams.get('setlang') || '').toLowerCase();
+            if (!curMkt || /^ar-(sa|eg|ae|jo|kw|qa|om|bh|ye|iq|lb|sy)$/i.test(curMkt)) {
+              u.searchParams.set('mkt', 'en-GB');
+            }
+            if (!curCc || /^(sa|eg|ae|jo|kw|qa|om|bh|ye|iq|lb|sy)$/i.test(curCc)) {
+              u.searchParams.set('cc', 'GB');
+            }
+            if (!qFormAr && (!curLang || curLang === 'ar')) {
+              u.searchParams.set('setlang', 'en');
+            }
+          }
+          else if (h.indexOf('duckduckgo.com') !== -1) u.searchParams.set('kp', '-2');
+          else if (h.indexOf('google.com') !== -1) u.searchParams.set('safe', 'off');
+          else if (h.indexOf('yandex.') !== -1) u.searchParams.set('fyandex', '0');
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        navigateInsideGateway(u.toString(), false);
+      } else if (method === 'post') {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          window.parent.postMessage({ type: 'alaghalab-navigate', url: u.toString(), title: document.title || '' }, '*');
+        } catch (pmErr) {}
+        var postAction = PROXY_ORIGIN + '/api/browse?url=' + encodeURIComponent(u.toString()) + GATEWAY_QS + '&approved=1&nocache=1';
+        var tmpForm = document.createElement('form');
+        tmpForm.method = 'POST';
+        tmpForm.action = postAction;
+        tmpForm.setAttribute('data-alaghalab-proxied-form', '1');
+        tmpForm.style.display = 'none';
+        fd.forEach(function(val, key) {
+          if (typeof val === 'string') {
+            var inp = document.createElement('input');
+            inp.type = 'hidden';
+            inp.name = key;
+            inp.value = val;
+            tmpForm.appendChild(inp);
+          }
+        });
+        (document.body || document.documentElement).appendChild(tmpForm);
+        tmpForm.submit();
+      }
     } catch (err) {}
+  }, false);
+
+  // Neutralize dynamically mounted Bing/GDPR cookie banners, auto-accept approved hosts once, & enhance search inputs
+  var COOKIE_BANNER_SEL = '#bnp_container,#bnp_cookie_banner,#bnp_overlay,#bnp_ttc_div,.bnp_banner,[id^="bnp_"],.msccBannerV2,#msccBannerV2,.b_cookie_banner,#onetrust-consent-sdk,#onetrust-banner-sdk,#CybotCookiebotDialog,.fc-consent-root,#qc-cmp2-container';
+  var CONSENT_HANDLED_THIS_PAGE = false;
+  function extractDocCookiesObj() {
+    var obj = {};
+    try {
+      var raw = document.cookie || '';
+      if (!raw) return obj;
+      var pairs = raw.split(';');
+      for (var i = 0; i < pairs.length && i < 40; i++) {
+        var part = pairs[i].trim();
+        var eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        var k = part.slice(0, eq).trim();
+        var v = part.slice(eq + 1).trim();
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        obj[k] = v;
+      }
+    } catch (e) {}
+    return obj;
+  }
+
+  function markCookieHostApprovedLocally(host, extraCookies) {
+    if (!host) return;
+    var payloadCookies = extraCookies || extractDocCookiesObj();
+    try {
+      var list = JSON.parse(localStorage.getItem('alaghalab_cookie_approved_v1') || '[]');
+      if (!Array.isArray(list)) list = [];
+      if (list.indexOf(host) === -1) {
+        list.push(host);
+        if (list.length > 200) list = list.slice(-200);
+        localStorage.setItem('alaghalab_cookie_approved_v1', JSON.stringify(list));
+      }
+    } catch (e) {}
+    try {
+      fetch(PROXY_ORIGIN + '/api/cookies/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: host, cookies: payloadCookies })
+      }).catch(function() {});
+    } catch (e) {}
+    try {
+      window.parent.postMessage({ type: 'alaghalab-cookie-approved', host: host, cookies: payloadCookies }, '*');
+    } catch (e) {}
+  }
+
+  function isCookieHostLocallyApproved(host) {
+    if (COOKIE_AUTO_ACCEPT) return true;
+    if (!host) return false;
+    try {
+      var list = JSON.parse(localStorage.getItem('alaghalab_cookie_approved_v1') || '[]');
+      if (Array.isArray(list)) {
+        for (var i = 0; i < list.length; i++) {
+          var h = String(list[i] || '').toLowerCase();
+          if (h && (host === h || host.slice(-h.length - 1) === '.' + h)) return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  var CONSENT_ACCEPT_RE = /^(السماح بكل ملفات تعريف الارتباط|السماح بجميع ملفات تعريف الارتباط|السماح بملفات تعريف الارتباط|قبول الكل|قبول جميع ملفات تعريف الارتباط|قبول ملفات تعريف الارتباط|أوافق على الكل|accept all|accept all cookies|allow all|allow all cookies|allow essential and optional cookies|i agree|accept cookies|accept & continue|accept and continue|ik ga akkoord|alles accepteren|alle cookies accepteren|alle akzeptieren|tout accepter|accepter et continuer|aceptar todo)$/i;
+
+  function isAuthOrChatDialogElement(el) {
+    try {
+      if (!el || !el.closest) return false;
+      var box = el.closest('[role="dialog"], [aria-modal="true"], dialog, form, [class*="modal"], [class*="login"], [class*="signup"], [class*="auth"]');
+      if (!box) return false;
+      if (box.querySelector('input[type="password"], input[type="email"], input[name*="password" i], input[name*="username" i], input[name*="login" i]')) {
+        return true;
+      }
+      var bText = (box.textContent || '').slice(0, 650);
+      if (/(تسجيل الدخول|إنشاء حساب|كلمة المرور|sign in|log in|sign up|create account|forgot password)/i.test(bText) && !/(ملفات تعريف الارتباط|ملفات الارتباط|cookie|cookies)/i.test(bText)) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function hideOverlayNodeSafely(node) {
+    if (!node || !node.style || node === document.body || node === document.documentElement) return false;
+    if (node.getAttribute('data-alaghalab-dismissed') === '1') return false;
+    try {
+      if (node.tagName === 'DIALOG' && typeof node.close === 'function') {
+        try { node.close(); } catch (e) {}
+      }
+      node.setAttribute('data-alaghalab-dismissed', '1');
+      node.setAttribute('aria-hidden', 'true');
+      node.style.setProperty('display', 'none', 'important');
+      node.style.setProperty('visibility', 'hidden', 'important');
+      node.style.setProperty('opacity', '0', 'important');
+      node.style.setProperty('pointer-events', 'none', 'important');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function dismissBlockingOverlaysNow() {
+    var count = 0;
+    try {
+      var vw = window.innerWidth || document.documentElement.clientWidth || 380;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 640;
+      var explicitSel = '[role="dialog"], [aria-modal="true"], dialog[open], #bnp_container, #onetrust-consent-sdk, #onetrust-banner-sdk, #CybotCookiebotDialog, .fc-consent-root, #qc-cmp2-container, [class*="cookie" i][class*="modal" i], [class*="cookie" i][class*="banner" i], [class*="consent" i][class*="modal" i], [class*="consent" i][class*="overlay" i], [class*="backdrop" i], [class*="modal-backdrop" i], [class*="modal-overlay" i], [class*="age-gate" i], [class*="agegate" i], [id*="cookie" i], [id*="consent" i]';
+      var explicitNodes = document.querySelectorAll(explicitSel);
+      for (var i = 0; i < explicitNodes.length; i++) {
+        var el = explicitNodes[i];
+        if (!el || el === document.body || el === document.documentElement) continue;
+        if (el.tagName === 'HEADER' || el.tagName === 'NAV' || el.tagName === 'MAIN' || el.tagName === 'ARTICLE') continue;
+        var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (st && st.display === 'none') continue;
+        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        var isModalSemantics = el.matches('[role="dialog"], [aria-modal="true"], dialog[open], [class*="backdrop" i], [class*="overlay" i]');
+        if (!isModalSemantics && r && (r.width < 120 || r.height < 60)) continue;
+        if (hideOverlayNodeSafely(el)) count++;
+      }
+
+      // Also catch generic fixed/sticky overlays or curtains covering the viewport
+      var candidates = document.querySelectorAll('div, section, aside');
+      for (var j = 0; j < candidates.length && j < 900; j++) {
+        var cand = candidates[j];
+        if (!cand || cand === document.body || cand === document.documentElement) continue;
+        if (cand.getAttribute('data-alaghalab-dismissed') === '1') continue;
+        if (cand.id === 'root' || cand.id === 'app' || cand.id === '__next' || cand.id === 'main') continue;
+        var cs = window.getComputedStyle ? window.getComputedStyle(cand) : null;
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+        var zi = parseInt(cs.zIndex || '0', 10) || 0;
+        if (zi < 9) continue;
+        var rect = cand.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 70) continue;
+        // Preserve normal top navigation headers unless they clearly belong to cookie/consent banners
+        var hintStr = ((cand.id || '') + ' ' + (cand.className && typeof cand.className === 'string' ? cand.className : '')).toLowerCase();
+        var isTopHeader = rect.top <= 24 && rect.height <= 96 && !/(cookie|consent|popup|modal|gate|promo|banner)/i.test(hintStr);
+        if (isTopHeader) continue;
+        // Never strip active video players unless it is clearly a popup/modal/consent box
+        if (cand.querySelector('video') && !/(modal|popup|cookie|consent|overlay|gate)/i.test(hintStr)) continue;
+        var isCurtain = rect.width >= vw * 0.6 && rect.height >= vh * 0.45;
+        var isCenterCard = rect.width >= vw * 0.4 && rect.height >= vh * 0.2 && /(modal|popup|dialog|consent|cookie|overlay|backdrop|gate|disclaimer|blocker)/i.test(hintStr);
+        if (isCurtain || isCenterCard) {
+          if (hideOverlayNodeSafely(cand)) count++;
+        }
+      }
+
+      // Restore body/root scrolling, pointer events, and clear blur locks
+      unlockBodyScroll(false);
+      var wrappers = [document.documentElement, document.body, document.getElementById('root'), document.getElementById('app'), document.getElementById('__next')];
+      for (var wi = 0; wi < wrappers.length; wi++) {
+        var wEl = wrappers[wi];
+        if (!wEl || !wEl.style) continue;
+        wEl.removeAttribute('inert');
+        wEl.style.removeProperty('overflow');
+        wEl.style.removeProperty('overflow-y');
+        wEl.style.removeProperty('position');
+        wEl.style.removeProperty('filter');
+        wEl.style.removeProperty('-webkit-filter');
+        wEl.style.removeProperty('pointer-events');
+        if (wEl.classList) {
+          wEl.classList.remove('modal-open', 'overflow-hidden', 'no-scroll', 'noscroll', 'fixed', 'bnp_no_scroll');
+        }
+      }
+    } catch (e) {}
+    return count;
+  }
+
+  function unlockBodyScroll(onlyForCookieBanner) {
+    try {
+      if (onlyForCookieBanner) {
+        var openModal = document.querySelector('[role="dialog"]:not(#bnp_container):not([data-alaghalab-dismissed="1"]), [aria-modal="true"]:not(#bnp_container):not([data-alaghalab-dismissed="1"]), dialog[open]:not([data-alaghalab-dismissed="1"])');
+        if (openModal && openModal.offsetParent !== null) return;
+      }
+      if (document.body) {
+        if (document.body.classList) document.body.classList.remove('bnp_no_scroll');
+        if (!onlyForCookieBanner || document.querySelector('#bnp_container, .bnp_banner')) {
+          document.body.style.removeProperty('overflow');
+          document.body.style.removeProperty('overflow-y');
+        }
+      }
+      if (document.documentElement) {
+        if (document.documentElement.classList) document.documentElement.classList.remove('bnp_no_scroll');
+        if (!onlyForCookieBanner || document.querySelector('#bnp_container, .bnp_banner')) {
+          document.documentElement.style.removeProperty('overflow');
+        }
+      }
+    } catch (e) {}
+  }
+
+  function tryAutoAcceptApprovedCookies() {
+    if (CONSENT_HANDLED_THIS_PAGE) return;
+    if (!BASE_HOST || !isCookieHostLocallyApproved(BASE_HOST)) return;
+    try {
+      var loopKey = 'alaghalab_cc_ts_' + BASE_HOST + '_' + (window.location.pathname || '');
+      var prevTs = Number(sessionStorage.getItem(loopKey) || '0');
+      if (prevTs && (Date.now() - prevTs) < 12000) return;
+
+      var acceptTarget = null;
+      // 1. Specific consent selectors (Google/YouTube Consent, OneTrust, Cookiebot, FundingChoices, Bing, Meta)
+      var googleAcceptFormBtn = document.querySelector('form[action*="consent.google.com/save"] input[name="set_aps"][value="true"], form[action*="consent.youtube.com/save"] input[name="set_aps"][value="true"]');
+      if (googleAcceptFormBtn && googleAcceptFormBtn.form) {
+        acceptTarget = googleAcceptFormBtn.form.querySelector('button[type="submit"], input[type="submit"], button');
+      }
+      if (!acceptTarget) {
+        var directSels = [
+          '#L2AGLb',
+          '#onetrust-accept-btn-handler',
+          '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+          '.fc-cta-consent',
+          '#bnp_btn_accept',
+          'a#bnp_btn_accept',
+          '.bnp_btn_accept',
+          '.msccBannerV2 .cc_b_ok',
+          '[data-cookiebanner="accept_button"]',
+          'button[data-testid="cookie-policy-dialog-accept-button"]',
+          'button[aria-label*="Accept all" i]',
+          'button[aria-label*="قبول الكل"]',
+          '[role="dialog"] button',
+          '[role="dialog"] [role="button"]'
+        ];
+        for (var si = 0; si < directSels.length; si++) {
+          var cands = document.querySelectorAll(directSels[si]);
+          for (var ci = 0; ci < cands.length; ci++) {
+            var cand = cands[ci];
+            if (!cand || cand.offsetParent === null || isAuthOrChatDialogElement(cand)) continue;
+            if (si >= directSels.length - 2) {
+              var dialogEl = cand.closest ? cand.closest('[role="dialog"]') : null;
+              var dText = dialogEl ? (dialogEl.textContent || '') : '';
+              if (!/(ملفات تعريف الارتباط|ملفات الارتباط|cookies|cookie|consent|leveranciers)/i.test(dText)) continue;
+              var cText = (cand.textContent || cand.value || cand.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+              if (!CONSENT_ACCEPT_RE.test(cText)) continue;
+            }
+            acceptTarget = cand;
+            break;
+          }
+          if (acceptTarget) break;
+        }
+      }
+      if (!acceptTarget) {
+        var btns = document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a.bnp_btn_accept');
+        for (var bi = 0; bi < btns.length; bi++) {
+          var btn = btns[bi];
+          if (!btn || btn.offsetParent === null || isAuthOrChatDialogElement(btn)) continue;
+          var txt = (btn.textContent || btn.value || btn.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          if (CONSENT_ACCEPT_RE.test(txt)) {
+            acceptTarget = btn;
+            break;
+          }
+        }
+      }
+      if (acceptTarget) {
+        CONSENT_HANDLED_THIS_PAGE = true;
+        sessionStorage.setItem(loopKey, String(Date.now()));
+        var cookieOverlayRoot = acceptTarget.closest ? acceptTarget.closest('[role="dialog"], [aria-modal="true"], dialog, [class*="cookie" i], [class*="consent" i], [class*="modal" i]') : null;
+        acceptTarget.click();
+        setTimeout(function() {
+          unlockBodyScroll(true);
+          markCookieHostApprovedLocally(BASE_HOST, extractDocCookiesObj());
+        }, 220);
+        // Watchdog: if a third-party CMP modal freezes with an infinite spinner > 3.2s after accept, clear just that cookie overlay
+        if (cookieOverlayRoot && !isAuthOrChatDialogElement(cookieOverlayRoot)) {
+          setTimeout(function() {
+            try {
+              if (cookieOverlayRoot && cookieOverlayRoot.offsetParent !== null) {
+                var boxText = cookieOverlayRoot.textContent || '';
+                if (/(ملفات تعريف الارتباط|ملفات الارتباط|cookie|cookies|consent)/i.test(boxText) && !isAuthOrChatDialogElement(cookieOverlayRoot)) {
+                  hideOverlayNodeSafely(cookieOverlayRoot);
+                  unlockBodyScroll(false);
+                }
+              }
+            } catch (e) {}
+          }, 3200);
+        }
+      }
+    } catch (e) {}
+  }
+
+  document.addEventListener('click', function(ev) {
+    try {
+      var targetEl = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"], a, input[type="submit"], input[type="button"]') : ev.target;
+      if (!targetEl || isAuthOrChatDialogElement(targetEl)) return;
+      var labelTxt = (targetEl.textContent || targetEl.value || targetEl.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      var isBnpBtn = targetEl.id === 'bnp_btn_accept' || (targetEl.className && String(targetEl.className).indexOf('bnp_btn_accept') !== -1);
+      if (isBnpBtn || CONSENT_ACCEPT_RE.test(labelTxt)) {
+        setTimeout(function() {
+          unlockBodyScroll(true);
+          if (BASE_HOST) markCookieHostApprovedLocally(BASE_HOST, extractDocCookiesObj());
+        }, 180);
+      }
+    } catch (e) {}
   }, true);
+
+  function purgeCookieBannersAndEnhanceSearch() {
+    try {
+      tryAutoAcceptApprovedCookies();
+      var nodes = document.querySelectorAll(COOKIE_BANNER_SEL);
+      var hidAnyBanner = false;
+      for (var i = 0; i < nodes.length; i++) {
+        if (isAuthOrChatDialogElement(nodes[i])) continue;
+        nodes[i].style.setProperty('display', 'none', 'important');
+        nodes[i].style.setProperty('visibility', 'hidden', 'important');
+        nodes[i].style.setProperty('pointer-events', 'none', 'important');
+        nodes[i].setAttribute('aria-hidden', 'true');
+        hidAnyBanner = true;
+      }
+      if (hidAnyBanner) {
+        unlockBodyScroll(true);
+      }
+      var inputs = document.querySelectorAll('#sb_form_q, .b_searchbox, input[name="q"], textarea[name="q"]');
+      for (var j = 0; j < inputs.length; j++) {
+        var inp = inputs[j];
+        if (inp.getAttribute('data-alaghalab-ime') === '1') continue;
+        inp.setAttribute('data-alaghalab-ime', '1');
+        inp.setAttribute('dir', 'auto');
+        inp.setAttribute('autocomplete', 'off');
+        inp.setAttribute('autocorrect', 'off');
+        inp.setAttribute('autocapitalize', 'none');
+        inp.setAttribute('spellcheck', 'false');
+        inp.setAttribute('enterkeyhint', 'search');
+        inp.addEventListener('compositionstart', function() { this.dataset.alaghalabComposing = '1'; }, true);
+        inp.addEventListener('compositionend', function() { this.dataset.alaghalabComposing = '0'; }, true);
+      }
+      // Strip inline CSS blur / dim / censor filters from images, videos, and their immediate wrappers
+      var media = document.querySelectorAll('img, video, picture, source, canvas, [style*="blur("], [class*="blur"], [class*="blurred"], [class*="nsfw"], [class*="sensitive"], [data-blur]');
+      for (var m = 0; m < media.length; m++) {
+        var el = media[m];
+        if (!el || !el.style) continue;
+        var inlineFilter = (el.style.filter || el.style.webkitFilter || '').toLowerCase();
+        var inlineBackdrop = (el.style.backdropFilter || el.style.webkitBackdropFilter || '').toLowerCase();
+        var isImgOrVid = el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'PICTURE' || el.tagName === 'CANVAS';
+        if (isImgOrVid) {
+          el.style.setProperty('filter', 'none', 'important');
+          el.style.setProperty('-webkit-filter', 'none', 'important');
+          el.style.setProperty('opacity', '1', 'important');
+          el.style.setProperty('visibility', 'visible', 'important');
+        } else if (inlineFilter.indexOf('blur') !== -1 || inlineBackdrop.indexOf('blur') !== -1) {
+          el.style.setProperty('filter', 'none', 'important');
+          el.style.setProperty('-webkit-filter', 'none', 'important');
+          el.style.setProperty('backdrop-filter', 'none', 'important');
+          el.style.setProperty('-webkit-backdrop-filter', 'none', 'important');
+        }
+      }
+    } catch (e) {}
+  }
+  purgeCookieBannersAndEnhanceSearch();
+  dismissBlockingOverlaysNow();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() {
+      purgeCookieBannersAndEnhanceSearch();
+      dismissBlockingOverlaysNow();
+    }, { once: true });
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    try {
+      var bannerObs = new MutationObserver(function() {
+        purgeCookieBannersAndEnhanceSearch();
+        dismissBlockingOverlaysNow();
+      });
+      bannerObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+    } catch (e) {}
+  }
+  // Periodic watchdog to ensure blocking overlays, modals, and blur filters never reappear
+  setInterval(function() {
+    try {
+      purgeCookieBannersAndEnhanceSearch();
+      dismissBlockingOverlaysNow();
+      // Auto-click age gate / verification buttons if present
+      var ageBtnRE = /^(أنا أكبر من 18 عاما|أنا أكبر من 18 عاماً|أنا أكبر من ١٨ عاماً|i am 18 or older|i am 18|enter|أدخل|دخول|موافق|agree|i agree|continue|المتابعة)$/i;
+      var clickable = document.querySelectorAll('button, [role="button"], a, input[type="submit"]');
+      for (var i = 0; i < clickable.length; i++) {
+        var el = clickable[i];
+        if (!el || el.offsetParent === null) continue;
+        var txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (ageBtnRE.test(txt)) {
+          el.click();
+          break;
+        }
+      }
+    } catch (e) {}
+  }, 1800);
 })();
 </script>`;
 
@@ -4046,9 +5517,10 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
     cleaned = `<head>${topInjection}</head>${cleaned}`;
   }
 
-  // Place dark mode style tag last inside </head> too so it wins specificity over proxied site stylesheets when active
+  // Place layout & dark mode style tags last inside </head> too so they win specificity over proxied site stylesheets
   if (/<\/head>/i.test(cleaned)) {
-    cleaned = cleaned.replace(/<\/head>/i, `${darkStyleTag}</head>`);
+    const tailLayoutStyle = `<style id="alaghalab-layout-fix-tail">${layoutFixCss}</style>`;
+    cleaned = cleaned.replace(/<\/head>/i, `${tailLayoutStyle}${darkStyleTag}</head>`);
   }
 
   return cleaned;
@@ -4175,7 +5647,7 @@ async function tryFetchWaybackSnapshotHtml(
 ): Promise<{ html: string; snapshotUrl: string } | null> {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 4500);
     const metaResp = await fetch(
       `https://archive.org/wayback/available?url=${encodeURIComponent(targetUrl)}`,
       { signal: controller.signal, headers: { 'User-Agent': 'Mozilla/5.0' } }
@@ -4186,11 +5658,11 @@ async function tryFetchWaybackSnapshotHtml(
       archived_snapshots?: { closest?: { available?: boolean; url?: string; status?: string } };
     };
     const closest = data?.archived_snapshots?.closest;
-    if (!closest?.available || !closest.url || closest.status !== '200') return null;
+    if (!closest?.available || !closest.url || (closest.status && closest.status !== '200')) return null;
     const snapshotHttps = closest.url.replace(/^http:\/\//i, 'https://');
     const validated = await validateExternalUrl(snapshotHttps);
     if (!validated) return null;
-    const snapRes = await safeFetchExternal(validated.toString(), 4800, lang, viewMode, { safeSearchOff: true, route: 'ipv4' });
+    const snapRes = await safeFetchExternal(validated.toString(), 5200, lang, viewMode, { safeSearchOff: true, route: 'ipv4' });
     if (!snapRes.response.ok) return null;
     let html = await decodeResponseHtml(snapRes.response);
     if (html.length < 400) return null;
@@ -4362,20 +5834,21 @@ async function renderGatewayFallbackHtml(
     Promise.race([promise.catch(() => fallback), new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
 
   const fetchBundle = async (q: string) => {
-    const [bingOrganic, wikiDdg, imgPages, vidList, news] = await Promise.all([
+    const [bingOrganic, wikiDdg, imgPages, vidList, news, directSite] = await Promise.all([
       withTimeout(fetchBingWebResults(q, 14, effectiveLang, true), 3800, [] as SerpWebItem[]),
       withTimeout(fetchLiveWebSources(q), 3600, []),
       withTimeout(fetchBingImagesAndPages(q, 16, effectiveLang, true), 3800, { images: [] as SerpImageItem[], pages: [] as SerpWebItem[] }),
       withTimeout(fetchBingVideos(q, false, 8, effectiveLang, true), 3800, [] as SerpVideoItem[]),
       isSearchEngine && query ? withTimeout(fetchBingNewsRss(query, 4, effectiveLang), 2800, [] as SerpWebItem[]) : Promise.resolve([]),
+      withTimeout(fetchDirectSiteMatch(q, effectiveLang), 3200, null as SerpWebItem | null),
     ]);
-    return { bingOrganic, wikiDdg, imgPages, vidList, news };
+    return { bingOrganic, wikiDdg, imgPages, vidList, news, directSite };
   };
 
   try {
     let bundle = await fetchBundle(slugQuery);
     // If specific URL slug returned zero media/results, retry cleanly with simplified domain or first 2 meaningful words
-    if (bundle.imgPages.images.length === 0 && bundle.bingOrganic.length === 0 && bundle.vidList.length === 0) {
+    if (bundle.imgPages.images.length === 0 && bundle.bingOrganic.length === 0 && bundle.vidList.length === 0 && !bundle.directSite) {
       const simplerQuery = slugQuery.split(/\s+/).filter((w) => w.length > 2).slice(0, 2).join(' ') || domain.split('.')[0] || slugQuery;
       if (simplerQuery && simplerQuery !== slugQuery) {
         bundle = await fetchBundle(simplerQuery);
@@ -4384,6 +5857,10 @@ async function renderGatewayFallbackHtml(
     resolvedImages = bundle.imgPages.images.slice(0, 16);
     resolvedVideos = bundle.vidList.slice(0, 8);
     const seen = new Set<string>();
+    if (bundle.directSite && !seen.has(bundle.directSite.url)) {
+      seen.add(bundle.directSite.url);
+      resolvedPages.push(bundle.directSite);
+    }
     for (const p of bundle.bingOrganic) {
       if (!seen.has(p.url)) {
         seen.add(p.url);
@@ -4425,7 +5902,13 @@ async function renderGatewayFallbackHtml(
   const qsSuffix = `${unlock ? '&unlock=1' : ''}&view=${viewMode}${autoTranslateAr ? '&translate=ar' : ''}${
     safeSearchOff ? '&safesearch=off' : '&safesearch=on'
   }&dark=1${route !== 'auto' ? `&route=${encodeURIComponent(route)}` : ''}`;
-  const bingHref = `/api/browse?url=${encodeURIComponent(`https://www.bing.com/search?q=${encodedQ}&adlt=off&mkt=ar-SA`)}&unlock=1&safesearch=off&dark=1&view=${viewMode}`;
+  const queryIsArabic = /[\u0600-\u06FF]/.test(query || slugQuery || '');
+  const bingLocale = safeSearchOff
+    ? `mkt=en-GB&cc=GB&setlang=${queryIsArabic ? 'ar' : 'en'}`
+    : effectiveLang === 'en'
+    ? 'mkt=en-US&setlang=en&cc=US'
+    : 'mkt=ar-SA&setlang=ar&cc=SA';
+  const bingHref = `/api/browse?url=${encodeURIComponent(`https://www.bing.com/search?q=${encodedQ}&adlt=off&${bingLocale}`)}&unlock=1&safesearch=off&dark=1&view=${viewMode}`;
   const wikiHref = `/api/browse?url=${encodeURIComponent(`https://ar.wikipedia.org/w/index.php?search=${encodedQ}`)}&unlock=1&safesearch=off&dark=1&view=${viewMode}`;
   const originHomeHref = originHomeUrl
     ? `/api/browse?url=${encodeURIComponent(originHomeUrl)}&unlock=1&safesearch=off&dark=1&view=${viewMode}`
@@ -4523,7 +6006,7 @@ async function renderGatewayFallbackHtml(
     </div>
   </div>
   <div class="wrap">
-    <form class="sbox" onsubmit="var v=this.q.value.trim();if(v){location.href='/api/browse?url='+encodeURIComponent('https://www.bing.com/search?q='+encodeURIComponent(v)+'&adlt=off&mkt=ar-SA')+'&unlock=1&safesearch=off&dark=1&view=${viewMode}';}return false;" style="display:flex;gap:8px;margin-bottom:14px;">
+    <form class="sbox" onsubmit="var v=this.q.value.trim();if(v){var hasAr=/[\u0600-\u06FF]/.test(v);location.href='/api/browse?url='+encodeURIComponent('https://www.bing.com/search?q='+encodeURIComponent(v)+'&adlt=off&mkt=en-GB&cc=GB&setlang='+(hasAr?'ar':'en'))+'&unlock=1&safesearch=off&dark=1&view=${viewMode}';}return false;" style="display:flex;gap:8px;margin-bottom:14px;">
       <input name="q" value="${escapeHtml(query || slugQuery || '')}" placeholder="ابحث مباشرة داخل النافذة بدون قيود..." style="flex:1;padding:10px 14px;border-radius:12px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:13.5px;outline:none;" />
       <button type="submit" style="padding:0 18px;border-radius:12px;border:0;background:#0284c7;color:#fff;font-weight:700;font-size:13px;cursor:pointer;">بحث</button>
     </form>
@@ -4612,7 +6095,13 @@ app.get('/api/asset', async (req, res) => {
   const refOrigin = parseSafeRefOrigin(req.query.ref);
   const assetProxyOrigin = getRequestProxyOrigin(req);
   const refQs = refOrigin ? `&ref=${encodeURIComponent(refOrigin.replace(/\/$/, ''))}` : '';
-  const cacheKey = `${rawUrl}|${refOrigin}|${assetProxyOrigin}`;
+  const dohProvider: DohProviderId =
+    typeof req.query.doh === 'string'
+      ? normalizeDohProvider(req.query.doh)
+      : vpnSession.connected
+      ? vpnSession.dohProvider
+      : 'system';
+  const cacheKey = `${rawUrl}|${refOrigin}|${assetProxyOrigin}|${dohProvider}`;
   try {
     const cached = cssAssetCache.get(cacheKey);
     if (cached) {
@@ -4625,10 +6114,13 @@ app.get('/api/asset', async (req, res) => {
     let currentUrl = unwrapKnownRedirectUrl(rawUrl);
     let response: (Response | NodeHttpResponse) | null = null;
     let finalUrl = currentUrl;
+    let boundDohIp: string | null = null;
 
     for (let hop = 0; hop < 4; hop++) {
-      const validated = await validateExternalUrl(currentUrl);
-      if (!validated) return res.status(403).send('');
+      const validatedTarget = await resolveValidatedExternalTarget(currentUrl, dohProvider);
+      if (!validatedTarget) return res.status(403).send('');
+      const validated = validatedTarget.url;
+      boundDohIp = dohProvider !== 'system' && validatedTarget.dohInfo?.ip ? validatedTarget.dohInfo.ip : null;
       finalUrl = validated.toString();
       const effectiveReferer = refOrigin || `${validated.origin}/`;
 
@@ -4640,14 +6132,28 @@ app.get('/api/asset', async (req, res) => {
         Referer: effectiveReferer,
       };
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      try {
-        response = await fetch(finalUrl, { redirect: 'manual', signal: controller.signal, headers: baseHeaders });
-      } catch {
-        response = null;
-      } finally {
-        clearTimeout(timer);
+      if (boundDohIp) {
+        try {
+          response = await nodeHttpFetch(finalUrl, {
+            family: net.isIPv6(boundDohIp) ? 6 : 4,
+            timeoutMs: 8000,
+            headers: baseHeaders,
+            resolvedIp: boundDohIp,
+          });
+        } catch {
+          response = null;
+        }
+      }
+      if (!response) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          response = await fetch(finalUrl, { redirect: 'manual', signal: controller.signal, headers: baseHeaders });
+        } catch {
+          response = null;
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
       if (!response || response.status === 403 || response.status === 406 || response.status === 429) {
@@ -4676,6 +6182,7 @@ app.get('/api/asset', async (req, res) => {
               family: 4,
               timeoutMs: 8000,
               headers: altHeaders,
+              resolvedIp: boundDohIp,
             });
             if (alt.ok || (alt.status >= 300 && alt.status < 400)) {
               response = alt;
@@ -4701,6 +6208,11 @@ app.get('/api/asset', async (req, res) => {
     }
 
     let css = new TextDecoder('utf-8', { fatal: false }).decode(await response.arrayBuffer());
+    try {
+      recordVpnTunnelActivity(new URL(finalUrl).hostname, boundDohIp, undefined, Buffer.byteLength(css, 'utf8'));
+    } catch {
+      // ignore
+    }
     // Strip Firefox-only @-moz-document anti-clone warning rule that confuses parsers/validators
     css = css.replace(/@-moz-document[\s\S]*?\}\s*\}/gi, '');
     // Rewrite url(...) assets inside CSS: resolve relative URLs and route images/fonts through absolute /api/media
@@ -4791,69 +6303,235 @@ app.get('/api/vendor/hls.js', async (_req, res) => {
   return res.status(502).send('/* hls.js unavailable */');
 });
 
-app.options('/api/xhr', (_req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+const XHR_ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
+const XHR_SAFE_FORWARD_HEADERS = new Set([
+  'accept',
+  'content-type',
+  'authorization',
+  'x-csrf-token',
+  'x-xsrf-token',
+  'x-requested-with',
+  'x-api-key',
+  'x-client-version',
+  'x-app-version',
+  'x-device-id',
+  'range',
+  'if-none-match',
+  'if-modified-since',
+]);
+
+function resolveAllowedXhrCorsOrigin(req: express.Request): string | null {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const proxyOrigin = getRequestProxyOrigin(req);
+  if (!origin) return proxyOrigin || null;
+  if (NATIVE_APP_ORIGINS.has(origin) || (proxyOrigin && origin === proxyOrigin)) {
+    return origin;
+  }
+  try {
+    const parsed = new URL(origin);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname === 'localhost') {
+      return origin;
+    }
+  } catch {
+    // invalid origin
+  }
+  return null;
+}
+
+app.options('/api/xhr', (req, res) => {
+  const allowedOrigin = resolveAllowedXhrCorsOrigin(req);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-CSRF-Token, X-XSRF-Token, X-Requested-With, X-Api-Key, X-Client-Version, X-App-Version, X-Device-Id, Accept, Range'
+  );
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Type, X-Final-Url');
   return res.status(204).end();
 });
 
-// Transparent CORS-free XHR/Fetch proxy for in-page video players & web apps (/api/xhr?url=...&ref=...)
-app.all('/api/xhr', async (req, res) => {
-  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-  if (!rawUrl) return res.status(400).send('Missing url');
-  const refOrigin = parseSafeRefOrigin(req.query.ref);
-  const xhrProxyOrigin = getRequestProxyOrigin(req);
-  const refQs = refOrigin ? `&ref=${encodeURIComponent(refOrigin.replace(/\/$/, ''))}` : '';
+// Transparent SSRF-safe XHR/Fetch proxy for in-page video players, modals & web apps (/api/xhr?url=...&ref=...)
+app.all(
+  '/api/xhr',
+  express.text({ type: ['text/*', 'application/xml', 'application/csp-report'], limit: '5mb' }),
+  express.raw({ type: ['application/octet-stream', 'multipart/form-data'], limit: '5mb' }),
+  async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) return res.status(400).send('Missing url');
 
-  try {
-    const currentUrl = unwrapKnownRedirectUrl(rawUrl);
-    const validated = await validateExternalUrl(currentUrl);
-    if (!validated) return res.status(403).send('Blocked private/invalid URL');
-
-    const method = req.method === 'POST' ? 'POST' : req.method === 'HEAD' ? 'HEAD' : 'GET';
-    const headers: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: '*/*',
-      Referer: refOrigin || `${validated.origin}/`,
-    };
-    if (refOrigin) headers.Origin = refOrigin.replace(/\/$/, '');
-
-    let bodyPayload: string | undefined;
-    if (method === 'POST' && req.body) {
-      bodyPayload = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-      headers['Content-Type'] = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : 'application/json';
+    const reqMethod = String(req.method || 'GET').toUpperCase();
+    if (!XHR_ALLOWED_METHODS.has(reqMethod)) {
+      return res.status(405).send('Method Not Allowed');
     }
 
-    const r = await nodeHttpFetch(validated.toString(), {
-      method,
-      headers,
-      body: bodyPayload,
-      timeoutMs: 12000,
-    });
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-    const ct = r.headers.get('content-type') || 'application/octet-stream';
-    res.setHeader('Content-Type', ct);
+    const refOrigin = parseSafeRefOrigin(req.query.ref);
+    const xhrProxyOrigin = getRequestProxyOrigin(req);
+    const refQs = refOrigin ? `&ref=${encodeURIComponent(refOrigin.replace(/\/$/, ''))}` : '';
+    const activeRegion = vpnSession.connected ? vpnSession.region : 'auto';
+    const dohProvider: DohProviderId =
+      typeof req.query.doh === 'string'
+        ? normalizeDohProvider(req.query.doh)
+        : vpnSession.connected
+        ? vpnSession.dohProvider
+        : 'system';
 
-    const buf = Buffer.from(await r.arrayBuffer());
-    const looksLikeM3u8 =
-      /\.m3u8(\?|$|#)/i.test(validated.toString()) ||
-      /mpegurl/i.test(ct) ||
-      buf.slice(0, 12).toString('utf8').startsWith('#EXTM3U');
-
-    if (looksLikeM3u8) {
-      const text = buf.toString('utf8');
-      const rewritten = rewriteM3u8Manifest(text, validated.toString(), xhrProxyOrigin, refQs);
-      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-      return res.status(r.status).send(rewritten);
+    const allowedOrigin = resolveAllowedXhrCorsOrigin(req);
+    if (req.headers.origin && !allowedOrigin) {
+      return res.status(403).send('CORS origin not allowed');
     }
-    return res.status(r.status).send(buf);
-  } catch (err: any) {
-    const info = getCleanErrorInfo(err);
-    return res.status(info.status).send(info.message);
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Type, X-Final-Url');
+    }
+
+    try {
+      let currentUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(rawUrl), true, activeRegion);
+      let currentMethod = reqMethod;
+
+      const safeForwardedHeaders: Record<string, string> = {};
+      for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+        const lowerKey = rawKey.toLowerCase();
+        const isSafe =
+          XHR_SAFE_FORWARD_HEADERS.has(lowerKey) ||
+          ((lowerKey.startsWith('x-client-') || lowerKey.startsWith('x-app-')) && lowerKey.length <= 40);
+        if (!isSafe) continue;
+        const valStr = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal || '');
+        const cleanVal = valStr.replace(/[\r\n]+/g, ' ').trim();
+        if (cleanVal && cleanVal.length <= 4096) {
+          safeForwardedHeaders[lowerKey] = cleanVal;
+        }
+      }
+
+      let currentBody: string | Buffer | undefined;
+      if (currentMethod === 'POST' || currentMethod === 'PUT' || currentMethod === 'PATCH' || currentMethod === 'DELETE') {
+        if (Buffer.isBuffer(req.body)) {
+          if (req.body.byteLength > 5 * 1024 * 1024) return res.status(413).send('Payload too large');
+          currentBody = req.body;
+        } else if (typeof req.body === 'string') {
+          if (Buffer.byteLength(req.body, 'utf8') > 5 * 1024 * 1024) return res.status(413).send('Payload too large');
+          currentBody = req.body;
+        } else if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+          const reqCt = String(req.headers['content-type'] || '').toLowerCase();
+          if (reqCt.includes('application/x-www-form-urlencoded')) {
+            const params = new URLSearchParams();
+            for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+              if (Array.isArray(v)) {
+                for (const item of v) params.append(k, String(item));
+              } else if (v !== undefined && v !== null) {
+                params.append(k, String(v));
+              }
+            }
+            currentBody = params.toString();
+          } else {
+            currentBody = JSON.stringify(req.body);
+            if (!safeForwardedHeaders['content-type']) {
+              safeForwardedHeaders['content-type'] = 'application/json';
+            }
+          }
+        }
+      }
+
+      const xhrCookieJar = new Map<string, Map<string, string>>();
+      let finalValidated: URL | null = null;
+      let boundDohIp: string | null = null;
+      let r: NodeHttpResponse | null = null;
+      let initialHost = '';
+
+      for (let hop = 0; hop < 4; hop++) {
+        const validatedTarget = await resolveValidatedExternalTarget(currentUrl, dohProvider);
+        if (!validatedTarget) return res.status(403).send('Blocked private/invalid URL');
+        const validated = validatedTarget.url;
+        if (hop === 0) initialHost = validated.hostname;
+        finalValidated = validated;
+        boundDohIp = dohProvider !== 'system' && validatedTarget.dohInfo?.ip ? validatedTarget.dohInfo.ip : null;
+
+        const headers: Record<string, string> = {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: safeForwardedHeaders.accept || '*/*',
+          Referer: refOrigin || `${validated.origin}/`,
+        };
+        if (refOrigin) headers.Origin = refOrigin.replace(/\/$/, '');
+
+        for (const [hk, hv] of Object.entries(safeForwardedHeaders)) {
+          if (hk === 'authorization' && validated.hostname !== initialHost) continue;
+          if (hk === 'accept') continue;
+          headers[hk] = hv;
+        }
+
+        const xhrBaseCookie = buildUnrestrictedCookies(validated.hostname, true, true, activeRegion);
+        const xhrCookieHeader = getCookieHeaderFromJar(xhrCookieJar, validated.hostname, xhrBaseCookie, PERSISTENT_HOST_COOKIES);
+        if (xhrCookieHeader) {
+          headers.Cookie = xhrCookieHeader;
+        }
+
+        try {
+          r = await nodeHttpFetch(validated.toString(), {
+            method: currentMethod,
+            headers,
+            body: currentBody,
+            timeoutMs: 12000,
+            resolvedIp: boundDohIp,
+          });
+        } catch (err) {
+          if (boundDohIp) {
+            r = await nodeHttpFetch(validated.toString(), {
+              method: currentMethod,
+              headers,
+              body: currentBody,
+              timeoutMs: 12000,
+            });
+          } else {
+            throw err;
+          }
+        }
+        storeCookiesInJar(xhrCookieJar, validated.hostname, r.rawSetCookies, PERSISTENT_HOST_COOKIES);
+
+        const loc = r.headers.get('location');
+        if (r.status >= 300 && r.status < 400 && loc) {
+          const nextUrl = new URL(loc, validated.toString()).toString();
+          if (r.status === 303 || ((r.status === 301 || r.status === 302) && currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
+            currentMethod = 'GET';
+            currentBody = undefined;
+            delete safeForwardedHeaders['content-type'];
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
+
+      if (!r || !finalValidated) {
+        return res.status(502).send('Upstream request failed');
+      }
+
+      const ct = r.headers.get('content-type') || 'application/octet-stream';
+      res.setHeader('Content-Type', ct);
+      res.setHeader('X-Final-Url', finalValidated.toString());
+
+      const buf = Buffer.from(await r.arrayBuffer());
+      recordVpnTunnelActivity(finalValidated.hostname, boundDohIp, undefined, buf.byteLength);
+      const looksLikeM3u8 =
+        /\.m3u8(\?|$|#)/i.test(finalValidated.toString()) ||
+        /mpegurl/i.test(ct) ||
+        buf.slice(0, 12).toString('utf8').startsWith('#EXTM3U');
+
+      if (looksLikeM3u8) {
+        const text = buf.toString('utf8');
+        const rewritten = rewriteM3u8Manifest(text, finalValidated.toString(), xhrProxyOrigin, refQs);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        return res.status(r.status).send(rewritten);
+      }
+      return res.status(r.status).send(buf);
+    } catch (err: any) {
+      const info = getCleanErrorInfo(err);
+      return res.status(info.status).send(info.message);
+    }
   }
-});
+);
 
 app.options('/api/media', (_req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -4875,6 +6553,12 @@ app.get('/api/media', async (req, res) => {
   const mediaProxyOrigin = getRequestProxyOrigin(req);
   const refQs = refOrigin ? `&ref=${encodeURIComponent(refOrigin.replace(/\/$/, ''))}` : '';
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+  const dohProvider: DohProviderId =
+    typeof req.query.doh === 'string'
+      ? normalizeDohProvider(req.query.doh)
+      : vpnSession.connected
+      ? vpnSession.dohProvider
+      : 'system';
 
   try {
     let currentUrl = unwrapKnownRedirectUrl(rawUrl);
@@ -4893,13 +6577,16 @@ app.get('/api/media', async (req, res) => {
 
     let response: (Response | NodeHttpResponse) | null = null;
     let finalUrl = currentUrl;
+    let boundDohIp: string | null = null;
 
     for (let hop = 0; hop < 5; hop++) {
       currentUrl = unwrapKnownRedirectUrl(currentUrl);
-      const validated = await validateExternalUrl(currentUrl);
-      if (!validated) {
+      const validatedTarget = await resolveValidatedExternalTarget(currentUrl, dohProvider);
+      if (!validatedTarget) {
         return res.status(403).send('Blocked private/invalid URL');
       }
+      const validated = validatedTarget.url;
+      boundDohIp = dohProvider !== 'system' && validatedTarget.dohInfo?.ip ? validatedTarget.dohInfo.ip : null;
       finalUrl = validated.toString();
       const effectiveReferer = refOrigin || `${validated.origin}/`;
 
@@ -4914,18 +6601,32 @@ app.get('/api/media', async (req, res) => {
         headers.Range = rangeHeader;
       }
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14000);
-      try {
-        response = await fetch(finalUrl, {
-          redirect: 'manual',
-          signal: controller.signal,
-          headers,
-        });
-      } catch {
-        response = null;
-      } finally {
-        clearTimeout(timer);
+      if (boundDohIp) {
+        try {
+          response = await nodeHttpFetch(finalUrl, {
+            family: net.isIPv6(boundDohIp) ? 6 : 4,
+            timeoutMs: 14000,
+            headers,
+            resolvedIp: boundDohIp,
+          });
+        } catch {
+          response = null;
+        }
+      }
+      if (!response) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 14000);
+        try {
+          response = await fetch(finalUrl, {
+            redirect: 'manual',
+            signal: controller.signal,
+            headers,
+          });
+        } catch {
+          response = null;
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
       if (!response || response.status === 403 || response.status === 404 || response.status === 406 || response.status === 429) {
@@ -4963,6 +6664,7 @@ app.get('/api/media', async (req, res) => {
               family: strat.family,
               timeoutMs: 12000,
               headers: altHeaders,
+              resolvedIp: boundDohIp,
             });
             if (altResp.ok || altResp.status === 206 || (altResp.status >= 300 && altResp.status < 400)) {
               response = altResp;
@@ -5055,6 +6757,11 @@ app.get('/api/media', async (req, res) => {
     if (buf.byteLength > 40 * 1024 * 1024) {
       return res.status(413).send('Media file exceeds 40MB limit');
     }
+    try {
+      recordVpnTunnelActivity(new URL(finalUrl).hostname, boundDohIp, undefined, buf.byteLength);
+    } catch {
+      // ignore
+    }
     if (!rangeHeader && !isDownload && buf.byteLength <= 2 * 1024 * 1024 && !contentType.toLowerCase().includes('text/html')) {
       mediaAssetCache.set(cacheKey, { buf, contentType }, 180_000);
     }
@@ -5066,33 +6773,71 @@ app.get('/api/media', async (req, res) => {
   }
 });
 
+// Record host cookie approval & optional consent cookies so approved sites stay unlocked without repeat prompts
+app.post('/api/cookies/approve', (req, res) => {
+  const rawHost = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  let host = normalizeCookieHost(rawHost);
+  if (!host && rawUrl) {
+    try {
+      host = normalizeCookieHost(new URL(rawUrl).hostname);
+    } catch {
+      host = '';
+    }
+  }
+  if (!isValidHostnameInput(host)) {
+    return res.status(400).json({ ok: false, error: 'Invalid host' });
+  }
+  const extraCookies =
+    req.body?.cookies && typeof req.body.cookies === 'object' && !Array.isArray(req.body.cookies)
+      ? (req.body.cookies as Record<string, string>)
+      : undefined;
+  approveHostCookies(host, extraCookies);
+  return res.json({ ok: true, host });
+});
+
 // Server-side Web Engine Proxy Gateway (/api/browse?url=...&lang=ar|en|auto&unlock=1&view=desktop|mobile&translate=ar&safesearch=off|on&route=auto|ipv4|ipv6|firefox|safari)
-app.get('/api/browse', async (req, res) => {
+app.all('/api/browse', async (req, res) => {
   const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'auto';
-  const unlock = true;
-  const safeSearchOff = true;
+  const unlock = req.query.unlock !== '0';
+  const safeSearchOff = req.query.safesearch !== 'on';
   const rawRoute = typeof req.query.route === 'string' ? req.query.route : 'auto';
   const route: ConnectionRouteId =
     rawRoute === 'ipv4' || rawRoute === 'ipv6' || rawRoute === 'firefox' || rawRoute === 'safari' ? rawRoute : 'auto';
-  const dohProvider: DohProviderId = normalizeDohProvider(req.query.doh);
-  const rawRegion = typeof req.query.region === 'string' ? req.query.region.trim().toLowerCase() : 'auto';
-  const regionProfile = REGION_PROFILE_MAP.get(rawRegion) || REGION_PROFILES[0];
-  const effectiveLang = lang === 'auto' && regionProfile.id !== 'auto' ? regionProfile.acceptLang : lang;
   const vpnActive = req.query.vpn !== '0';
+  const dohProvider: DohProviderId = vpnActive
+    ? typeof req.query.doh === 'string'
+      ? normalizeDohProvider(req.query.doh)
+      : vpnSession.connected
+      ? vpnSession.dohProvider
+      : 'auto'
+    : 'system';
+  const rawRegion = typeof req.query.region === 'string' ? req.query.region.trim().toLowerCase() : vpnSession.region || 'auto';
+  const regionProfile = REGION_PROFILE_MAP.get(rawRegion) || REGION_PROFILES[0];
+  const effectiveLang = vpnActive && regionProfile.id !== 'auto' ? regionProfile.acceptLang : lang;
   const viewMode: 'desktop' | 'mobile' = req.query.view === 'mobile' ? 'mobile' : 'desktop';
   const autoTranslateAr = req.query.translate === 'ar';
   const darkMode = req.query.dark !== '0';
-  const skipCache = req.query.nocache === '1';
+  const isPost = req.method === 'POST';
+  const skipCache = req.query.nocache === '1' || isPost;
+  const explicitlyApproved = req.query.approved === '1' || req.query.cookieConsent === 'auto';
   if (!rawUrl) {
     return res.status(400).send('Missing url parameter');
   }
 
   try {
-    let targetUrl = applySafeSearchOffToUrl(unwrapKnownRedirectUrl(rawUrl), safeSearchOff);
+    let targetUrl = applySafeSearchOffToUrl(
+      unwrapKnownRedirectUrl(rawUrl),
+      safeSearchOff,
+      vpnActive ? regionProfile.id : 'auto'
+    );
     let parsedHost = '';
     try {
       parsedHost = new URL(targetUrl).hostname.toLowerCase();
+      if (explicitlyApproved && parsedHost) {
+        approveHostCookies(parsedHost);
+      }
       if (parsedHost === 'onion' || parsedHost.endsWith('.onion')) {
         res.removeHeader('X-Frame-Options');
         res.removeHeader('Content-Security-Policy');
@@ -5104,6 +6849,7 @@ app.get('/api/browse', async (req, res) => {
     } catch {
       // let downstream validation handle malformed URLs
     }
+    const autoAcceptCookies = explicitlyApproved || (parsedHost ? isHostCookieApproved(parsedHost) : true);
     const cacheKey = `${targetUrl}::${effectiveLang}::${viewMode}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}::${route}::${dohProvider}::${regionProfile.id}::${autoTranslateAr ? 'tr' : 'raw'}::${darkMode ? 'd1' : 'd0'}`;
     if (!skipCache) {
       const cached = browseHtmlCache.get(cacheKey);
@@ -5124,23 +6870,81 @@ app.get('/api/browse', async (req, res) => {
         ? resolveViaDoH(parsedHost, dohProvider).catch(() => null)
         : Promise.resolve(null);
 
+    let forwardBody: string | undefined;
+    let forwardContentType: string | undefined;
+    if (isPost && req.body && typeof req.body === 'object') {
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+        if (Array.isArray(v)) {
+          for (const item of v) params.append(k, String(item ?? ''));
+        } else if (v !== undefined && v !== null) {
+          params.append(k, String(v));
+        }
+      }
+      forwardBody = params.toString();
+      forwardContentType = 'application/x-www-form-urlencoded';
+    } else if (isPost && typeof req.body === 'string') {
+      forwardBody = req.body;
+      forwardContentType = req.headers['content-type'] || 'application/x-www-form-urlencoded';
+    }
+
     let result: { response: NodeHttpResponse; finalUrl: string };
+    const effectiveDohParam: DohProviderId = vpnActive ? dohProvider : 'system';
+    const effectiveRegionParam: string = vpnActive ? regionProfile.id : 'auto';
     try {
-      result = await safeFetchExternal(targetUrl, 6500, effectiveLang, viewMode, { safeSearchOff, route });
+      result = await safeFetchExternal(targetUrl, 6500, effectiveLang, viewMode, {
+        safeSearchOff,
+        route,
+        autoAcceptCookies,
+        method: isPost ? 'POST' : 'GET',
+        body: forwardBody,
+        contentType: forwardContentType,
+        doh: effectiveDohParam,
+        region: effectiveRegionParam,
+      });
     } catch (firstErr) {
       // Automatic multi-route unblock failover when tunnel mode is active
-      if (!vpnActive) throw firstErr;
+      if (!vpnActive || isPost) throw firstErr;
       const altRoute: ConnectionRouteId = route === 'ipv4' ? 'ipv6' : route === 'firefox' ? 'safari' : 'firefox';
-      result = await safeFetchExternal(targetUrl, 6000, effectiveLang, viewMode, { safeSearchOff, route: altRoute });
+      result = await safeFetchExternal(targetUrl, 6000, effectiveLang, viewMode, {
+        safeSearchOff,
+        route: altRoute,
+        autoAcceptCookies,
+        doh: effectiveDohParam,
+        region: effectiveRegionParam,
+      });
     }
-    if (vpnActive && (result.response.status === 403 || result.response.status === 429) && route !== 'auto') {
-      try {
-        const retryResult = await safeFetchExternal(targetUrl, 5000, effectiveLang, viewMode, { safeSearchOff, route: 'auto' });
-        if (retryResult.response.status < result.response.status) {
-          result = retryResult;
+    const isRetryableOriginStatus = (code: number) =>
+      code === 403 ||
+      code === 406 ||
+      code === 429 ||
+      code === 451 ||
+      code === 502 ||
+      code === 503 ||
+      code === 504 ||
+      (code >= 520 && code <= 526);
+
+    if (!isPost && isRetryableOriginStatus(result.response.status)) {
+      const altRoutes: Array<{ r: ConnectionRouteId; vm: 'desktop' | 'mobile' }> = [
+        { r: route === 'firefox' ? 'safari' : route === 'safari' ? 'auto' : 'firefox', vm: viewMode },
+        { r: route === 'safari' ? 'firefox' : 'safari', vm: viewMode === 'desktop' ? 'mobile' : 'desktop' },
+      ];
+      for (const alt of altRoutes) {
+        try {
+          const retryResult = await safeFetchExternal(targetUrl, 6000, effectiveLang, alt.vm, {
+            safeSearchOff,
+            route: alt.r,
+            autoAcceptCookies,
+            doh: effectiveDohParam,
+            region: effectiveRegionParam,
+          });
+          if (retryResult.response.status < 400 || retryResult.response.status < result.response.status) {
+            result = retryResult;
+            if (!isRetryableOriginStatus(result.response.status)) break;
+          }
+        } catch {
+          // keep best response so far
         }
-      } catch {
-        // keep first response
       }
     }
     const resolvedDoh = await Promise.race([
@@ -5210,7 +7014,10 @@ app.get('/api/browse', async (req, res) => {
       result.response.status === 429 ||
       result.response.status === 202 ||
       result.response.status === 451 ||
-      result.response.status === 503;
+      result.response.status === 502 ||
+      result.response.status === 503 ||
+      result.response.status === 504 ||
+      (result.response.status >= 520 && result.response.status <= 526);
 
     if (isRestrictedStatus && contentType.includes('text/html')) {
       const snap = await tryFetchWaybackSnapshotHtml(targetUrl, lang, viewMode);
@@ -5230,7 +7037,87 @@ app.get('/api/browse', async (req, res) => {
     if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
       let html = await decodeResponseHtml(result.response);
 
-      if (isAntiBotChallengeHtml(result.response.status, html, result.finalUrl)) {
+      // Detect Bing regional Strict SafeSearch or zero-result MENA suppression (b_no / "لا توجد نتائج لـ") and automatically recover with unfiltered results
+      const hasBingQueryParam = (() => {
+        try {
+          const bu = new URL(result.finalUrl);
+          return bu.hostname.toLowerCase().endsWith('bing.com') && Boolean((bu.searchParams.get('q') || '').trim());
+        } catch {
+          return false;
+        }
+      })();
+      const hasBingOrganicContent = (body: string, checkUrl: string): boolean => {
+        if (/bing\.com\/images\/search/i.test(checkUrl)) {
+          return /class="[^"]*\biusc\b|m="\{/i.test(body);
+        }
+        if (/bing\.com\/videos\/search/i.test(checkUrl)) {
+          return /vrhm="/i.test(body);
+        }
+        return /<li[^>]*class="[^"]*\bb_algo\b|<li[^>]+data-bm="[^"]*"[\s\S]*?<h2[^>]*>[\s\S]*?<a/i.test(body);
+      };
+      const isBingStrictOrSuppressedWall =
+        /bing\.com/i.test(result.finalUrl) &&
+        (/البحث الآمن الصارم في Bing|requires the strict Bing SafeSearch|strict Bing SafeSearch setting/i.test(html) ||
+          (hasBingQueryParam &&
+            (/class="[^"]*\bb_no\b/i.test(html) ||
+              /لا توجد نتائج لـ|There are no results for/i.test(html) ||
+              !hasBingOrganicContent(html, result.finalUrl))));
+      if (isBingStrictOrSuppressedWall && safeSearchOff) {
+        let recoveredBing = false;
+        const bingQueryVal = (() => {
+          try {
+            return new URL(result.finalUrl).searchParams.get('q') || '';
+          } catch {
+            return '';
+          }
+        })();
+        const recoverySetLang = /[\u0600-\u06FF]/.test(bingQueryVal) ? 'ar' : 'en';
+        const recoveryMarkets: Array<{ mkt: string; cc: string; route: ConnectionRouteId; vm: 'desktop' | 'mobile'; reg: string }> = [
+          { mkt: 'en-GB', cc: 'GB', route: 'safari', vm: 'mobile', reg: 'gb' },
+          { mkt: 'en-US', cc: 'US', route: 'firefox', vm: 'desktop', reg: 'us' },
+        ];
+        for (const rec of recoveryMarkets) {
+          try {
+            const uRetry = new URL(result.finalUrl);
+            uRetry.searchParams.set('adlt', 'off');
+            uRetry.searchParams.set('mkt', rec.mkt);
+            uRetry.searchParams.set('cc', rec.cc);
+            uRetry.searchParams.set('setlang', recoverySetLang);
+            const unfiltRes = await safeFetchExternal(uRetry.toString(), 6000, 'en-GB,en;q=0.95', rec.vm, {
+              safeSearchOff: true,
+              route: rec.route,
+              autoAcceptCookies,
+              doh: effectiveDohParam,
+              region: rec.reg,
+            });
+            const unfiltHtml = await decodeResponseHtml(unfiltRes.response);
+            const stillBlocked =
+              /البحث الآمن الصارم في Bing|requires the strict Bing SafeSearch|strict Bing SafeSearch setting/i.test(unfiltHtml) ||
+              (hasBingQueryParam &&
+                (/class="[^"]*\bb_no\b/i.test(unfiltHtml) ||
+                  /لا توجد نتائج لـ|There are no results for/i.test(unfiltHtml) ||
+                  !hasBingOrganicContent(unfiltHtml, unfiltRes.finalUrl)));
+            if (unfiltRes.response.ok && !stillBlocked) {
+              result = unfiltRes;
+              html = unfiltHtml;
+              recoveredBing = true;
+              break;
+            }
+          } catch {
+            // try next recovery market
+          }
+        }
+        if (!recoveredBing) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res
+            .status(200)
+            .send(await renderGatewayFallbackHtml(result.finalUrl, 200, targetUrl, unlock, lang, viewMode, autoTranslateAr, safeSearchOff, route));
+        }
+      }
+
+      const isCloudflareHostErr =
+        /cf-error-details|Error code 52[0-6]|Web server is returning an unknown error/i.test(html);
+      if (isCloudflareHostErr || isAntiBotChallengeHtml(result.response.status, html, result.finalUrl)) {
         const snap = await tryFetchWaybackSnapshotHtml(result.finalUrl || targetUrl, lang, viewMode);
         if (snap) {
           const proxyOrigin = getRequestProxyOrigin(req);
@@ -5249,7 +7136,13 @@ app.get('/api/browse', async (req, res) => {
       for (let step = 0; step < 2; step++) {
         const nextUrl = extractInterstitialRedirectUrl(html, result.finalUrl);
         if (!nextUrl || nextUrl === result.finalUrl) break;
-        const nextResult = await safeFetchExternal(nextUrl, 10000, lang, viewMode, { safeSearchOff, route });
+        const nextResult = await safeFetchExternal(nextUrl, 10000, effectiveLang, viewMode, {
+          safeSearchOff,
+          route,
+          autoAcceptCookies,
+          doh: effectiveDohParam,
+          region: effectiveRegionParam,
+        });
         result = nextResult;
         contentType = result.response.headers.get('content-type') || 'text/html; charset=utf-8';
         if (/google\.[^/]+\/sorry\/|yandex\.[^/]+\/showcaptcha/i.test(result.finalUrl)) {
@@ -5269,9 +7162,20 @@ app.get('/api/browse', async (req, res) => {
             result.response.status === 429 ||
             result.response.status === 202 ||
             result.response.status === 451 ||
-            result.response.status === 503) &&
+            result.response.status === 502 ||
+            result.response.status === 503 ||
+            result.response.status === 504 ||
+            (result.response.status >= 520 && result.response.status <= 526)) &&
           contentType.includes('text/html')
         ) {
+          const snap = await tryFetchWaybackSnapshotHtml(result.finalUrl || targetUrl, lang, viewMode);
+          if (snap) {
+            const proxyOrigin = getRequestProxyOrigin(req);
+            const rewrittenSnap = rewriteHtmlForGateway(snap.html, snap.snapshotUrl, unlock, viewMode, autoTranslateAr, safeSearchOff, route, darkMode, dohProvider, regionProfile.id, proxyOrigin);
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('X-Alaghalab-Archive', '1');
+            return res.status(200).send(rewrittenSnap);
+          }
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
           return res
             .status(200)
@@ -5280,6 +7184,14 @@ app.get('/api/browse', async (req, res) => {
         if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
           html = await decodeResponseHtml(result.response);
           if (isAntiBotChallengeHtml(result.response.status, html, result.finalUrl)) {
+            const snap = await tryFetchWaybackSnapshotHtml(result.finalUrl || targetUrl, lang, viewMode);
+            if (snap) {
+              const proxyOrigin = getRequestProxyOrigin(req);
+              const rewrittenSnap = rewriteHtmlForGateway(snap.html, snap.snapshotUrl, unlock, viewMode, autoTranslateAr, safeSearchOff, route, darkMode, dohProvider, regionProfile.id, proxyOrigin);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.setHeader('X-Alaghalab-Archive', '1');
+              return res.status(200).send(rewrittenSnap);
+            }
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
             return res
               .status(200)
@@ -5292,10 +7204,10 @@ app.get('/api/browse', async (req, res) => {
 
       if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
         const proxyOrigin = getRequestProxyOrigin(req);
-        const rewritten = rewriteHtmlForGateway(html, result.finalUrl, unlock, viewMode, autoTranslateAr, safeSearchOff, route, darkMode, dohProvider, regionProfile.id, proxyOrigin);
+        const rewritten = rewriteHtmlForGateway(html, result.finalUrl, unlock, viewMode, autoTranslateAr, safeSearchOff, route, darkMode, dohProvider, regionProfile.id, proxyOrigin, autoAcceptCookies);
         const outStatus = result.response.status === 200 || unlock ? 200 : result.response.status;
-        if (outStatus === 200 && rewritten.length < 1_500_000) {
-          browseHtmlCache.set(cacheKey, { html: rewritten, finalUrl: result.finalUrl, status: 200 }, 180_000);
+        if (!isPost && outStatus === 200 && rewritten.length < 1_500_000) {
+          browseHtmlCache.set(cacheKey, { html: rewritten, finalUrl: result.finalUrl, status: 200 }, 600_000);
         }
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('X-Cache', 'MISS');
@@ -5735,17 +7647,21 @@ function parseRecencyScore(dateStr?: string, snippet?: string): number {
 }
 
 function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'): SerpWebItem[] {
-  const blocks = html.split(/<li[^>]*class="[^"]*\bb_algo\b/g).slice(1);
+  let blocks = html.split(/<li[^>]*class="[^"]*\bb_algo\b/g).slice(1);
+  if (blocks.length === 0) {
+    blocks = html.split(/<li[^>]*data-bm="[^"]*"[^>]*>/g).slice(1);
+  }
   const results: SerpWebItem[] = [];
   const seen = new Set<string>();
   for (const rawBlock of blocks) {
-    const block = rawBlock.split(/<\/li>\s*(?=<li|<\/ol>)/i)[0] || rawBlock.slice(0, 4000);
+    const block = rawBlock.split(/<\/li>\s*(?=<li|<\/ol>)/i)[0] || rawBlock.slice(0, 4500);
     const rawHref =
       block.match(/<h2[^>]*>[\s\S]*?href="([^"]+)"/i)?.[1] ||
       block.match(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*class="[^"]*\btil\b/i)?.[1];
     if (!rawHref) continue;
     const realUrl = unwrapKnownRedirectUrl(decodeHtmlEntities(rawHref));
     if (!realUrl || !/^https?:\/\//i.test(realUrl) || seen.has(realUrl)) continue;
+    if (/^https?:\/\/(?:www\.)?bing\.com\/(?:aclick|ck\/a\?[^"]*u=aHR0cHM6Ly93d3cuYmluZy5jb20)/i.test(realUrl)) continue;
     seen.add(realUrl);
     const title = stripHtml(decodeHtmlEntities(block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i)?.[1] || ''));
     const snipRaw =
@@ -5784,15 +7700,17 @@ async function fetchBingWebResults(
   safeSearchOff = true,
   timeSort = 'all'
 ): Promise<SerpWebItem[]> {
-  // Mobile Safari UA + explicit ADLT=OFF cookie returns real organic results where desktop datacenter UAs get b_no
-  const primaryMkt = lang === 'en' ? 'en-US' : 'ar-SA';
-  const primaryCc = lang === 'en' ? '&cc=US' : '';
+  // When SafeSearch is OFF, use unfiltered global markets (en-GB / en-US) while keeping setlang=ar for Arabic queries
+  const queryHasArabic = /[\u0600-\u06FF]/.test(query);
+  const primaryMkt = lang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : queryHasArabic ? 'ar-SA' : 'en-GB';
+  const primaryCc = lang === 'en' ? '&cc=US' : safeSearchOff ? '&cc=GB' : queryHasArabic ? '' : '&cc=GB';
+  const primarySetLang = queryHasArabic && lang !== 'en' ? 'ar' : 'en';
   const adlt = safeSearchOff ? '&adlt=off' : '';
   const mobileSafariUa =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
   const cookieHeader = safeSearchOff
-    ? 'SRCHHPGUSR=ADLT=OFF&CW=412&CH=915&CC=US; _SS=SID=1'
-    : 'SRCHHPGUSR=CW=412&CH=915';
+    ? `SRCHHPGUSR=ADLT=OFF&CW=412&CH=915&CC=${primaryMkt === 'en-GB' ? 'GB' : 'US'}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1`
+    : 'SRCHHPGUSR=CW=412&CH=915; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1';
 
   let timeFilterParam = '';
   if (timeSort === 'latest' || timeSort === 'day') {
@@ -5805,23 +7723,25 @@ async function fetchBingWebResults(
     timeFilterParam = '&qft=+filterui:age-1y';
   }
 
-  const fetchMarket = async (mkt: string, ccParam: string): Promise<SerpWebItem[]> => {
-    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${mkt.slice(0, 2)}${ccParam}${adlt}${timeFilterParam}`;
+  const fetchMarket = async (mkt: string, ccParam: string, setLangCode: string): Promise<SerpWebItem[]> => {
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${setLangCode}${ccParam}${adlt}${timeFilterParam}`;
     const html = await fetchTextWithTimeout(url, 3800, mobileSafariUa, {
       Cookie: cookieHeader,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': setLangCode === 'ar' ? 'ar-SA,ar;q=0.9,en;q=0.7' : 'en-GB,en;q=0.95',
     });
     if (!html) return [];
     return parseBingOrganicBlocks(html, limit, lang);
   };
 
   try {
-    let results = await fetchMarket(primaryMkt, primaryCc);
-    // Multi-market regional unblock failover (e.g. en-GB returns real organic results for brand queries suppressed on EU/BE default)
-    if (results.length < 3 && safeSearchOff) {
+    let results = await fetchMarket(primaryMkt, primaryCc, primarySetLang);
+    // Multi-market regional unblock failover (en-GB / en-US / ar-SA blend when fewer than 5 results)
+    if (results.length < 5 && safeSearchOff) {
       const backups = await Promise.all([
-        fetchMarket('en-GB', '&cc=GB'),
-        primaryMkt !== 'en-US' ? fetchMarket('en-US', '&cc=US') : Promise.resolve([]),
+        primaryMkt !== 'en-GB' ? fetchMarket('en-GB', '&cc=GB', 'en') : Promise.resolve([]),
+        primaryMkt !== 'en-US' ? fetchMarket('en-US', '&cc=US', 'en') : Promise.resolve([]),
+        queryHasArabic && primaryMkt !== 'ar-SA' ? fetchMarket('ar-SA', '&cc=SA', 'ar') : Promise.resolve([]),
       ]);
       const seen = new Set(results.map((r) => r.url));
       for (const batch of backups) {
@@ -5836,6 +7756,134 @@ async function fetchBingWebResults(
       }
     }
     return results.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDuckDuckGoWebResults(
+  query: string,
+  limit = 10,
+  lang: 'ar' | 'en' = 'ar',
+  safeSearchOff = true,
+  timeSort = 'all'
+): Promise<SerpWebItem[]> {
+  try {
+    const df =
+      timeSort === 'latest' || timeSort === 'day'
+        ? '&df=d'
+        : timeSort === 'week'
+        ? '&df=w'
+        : timeSort === 'month'
+        ? '&df=m'
+        : timeSort === 'year'
+        ? '&df=y'
+        : '';
+    const kp = safeSearchOff ? '&kp=-2' : '&kp=1';
+    const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}${kp}${df}`;
+    const html = await fetchTextWithTimeout(url, 3600, DESKTOP_CHROME_UA, {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.8,en;q=0.7',
+    });
+    if (!html || /anomaly\.js/i.test(html)) return [];
+
+    const results: SerpWebItem[] = [];
+    const seen = new Set<string>();
+    const blocks = html.split(/class="result\s+results_links/g).slice(1);
+    for (const block of blocks) {
+      const linkMatch = block.match(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!linkMatch) continue;
+      let href = decodeHtmlEntities(linkMatch[1]).trim();
+      if (href.startsWith('//')) href = `https:${href}`;
+      try {
+        const parsed = new URL(href, 'https://duckduckgo.com');
+        const uddg = parsed.searchParams.get('uddg');
+        if (uddg && /^https?:\/\//i.test(uddg)) href = uddg;
+      } catch {
+        // keep href
+      }
+      if (!/^https?:\/\//i.test(href) || seen.has(href)) continue;
+      seen.add(href);
+      const title = stripHtml(decodeHtmlEntities(linkMatch[2] || ''));
+      const snipRaw = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i)?.[1]
+        || block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
+        || '';
+      const snippet = stripHtml(decodeHtmlEntities(snipRaw));
+      const domain = extractDomain(href);
+      if (!domain) continue;
+      results.push({
+        title: title || domain,
+        url: href,
+        domain,
+        siteName: domain,
+        snippet:
+          snippet ||
+          (lang === 'en' ? `Direct web result from ${domain}.` : `نتيجة ويب مباشرة من ${domain}.`),
+        source: 'web',
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchBraveWebResults(
+  query: string,
+  limit = 10,
+  lang: 'ar' | 'en' = 'ar',
+  safeSearchOff = true,
+  timeSort = 'all'
+): Promise<SerpWebItem[]> {
+  try {
+    const tf =
+      timeSort === 'latest' || timeSort === 'day'
+        ? '&tf=pd'
+        : timeSort === 'week'
+        ? '&tf=pw'
+        : timeSort === 'month'
+        ? '&tf=pm'
+        : timeSort === 'year'
+        ? '&tf=py'
+        : '';
+    const url = `https://search.brave.com/search?q=${encodeURIComponent(query)}${tf}`;
+    const html = await fetchTextWithTimeout(url, 3600, DESKTOP_CHROME_UA, {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.8,en;q=0.7',
+      Cookie: safeSearchOff ? 'safesearch=off' : 'safesearch=moderate',
+    });
+    if (!html) return [];
+
+    const results: SerpWebItem[] = [];
+    const seen = new Set<string>();
+    const snippetBlocks = html.split(/class="snippet\b[^"]*"/g).slice(1);
+    for (const block of snippetBlocks) {
+      const aMatch = block.match(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!aMatch) continue;
+      const href = decodeHtmlEntities(aMatch[1]).trim();
+      const domain = extractDomain(href);
+      if (!domain || domain.includes('brave.com') || seen.has(href)) continue;
+      seen.add(href);
+      const titleMatch = block.match(/class="[^"]*snippet-title[^"]*"[^>]*>([\s\S]*?)<\/div>/i)
+        || block.match(/class="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+      const title = stripHtml(decodeHtmlEntities(titleMatch?.[1] || aMatch[2] || ''));
+      const descMatch = block.match(/class="[^"]*snippet-description[^"]*"[^>]*>([\s\S]*?)<\/p>/i)
+        || block.match(/class="[^"]*snippet-content[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const snippet = stripHtml(decodeHtmlEntities(descMatch?.[1] || ''));
+      results.push({
+        title: title || domain,
+        url: href,
+        domain,
+        siteName: domain,
+        snippet:
+          snippet ||
+          (lang === 'en' ? `Direct web result from ${domain}.` : `نتيجة ويب مباشرة من ${domain}.`),
+        source: 'web',
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
   } catch {
     return [];
   }
@@ -5899,17 +7947,18 @@ async function fetchBingImagesAndPages(
   query: string,
   limit = 24,
   lang: 'ar' | 'en' = 'ar',
-  _unlock = true
+  safeSearchOff = true
 ): Promise<{ images: SerpImageItem[]; pages: SerpWebItem[] }> {
   const images: SerpImageItem[] = [];
   const pages: SerpWebItem[] = [];
   const seenImg = new Set<string>();
   const seenPage = new Set<string>();
 
+  const queryHasArabic = /[\u0600-\u06FF]/.test(query);
   const attempts: Array<{ mkt: string; cc: string; ua: string }> = [
     {
-      mkt: lang === 'en' ? 'en-US' : 'ar-SA',
-      cc: 'US',
+      mkt: lang === 'en' ? 'en-US' : !queryHasArabic && safeSearchOff ? 'en-GB' : 'ar-SA',
+      cc: !queryHasArabic && lang !== 'en' && safeSearchOff ? 'GB' : 'US',
       ua: DESKTOP_CHROME_UA,
     },
     {
@@ -5924,11 +7973,14 @@ async function fetchBingImagesAndPages(
     },
   ];
 
+  const adltParam = safeSearchOff ? 'off' : 'strict';
+  const adltCookie = safeSearchOff ? 'ADLT=OFF&' : 'ADLT=STRICT&';
+
   for (const att of attempts) {
     if (images.length >= limit) break;
-    const url = `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=0&count=${limit}&mkt=${att.mkt}&adlt=off&cc=${att.cc}`;
+    const url = `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}`;
     const extraHeaders = {
-      Cookie: `SRCHHPGUSR=ADLT=OFF&CW=1366&CH=768&CC=${att.cc}; _SS=SID=1; SRCHUSR=DOB=20250101`,
+      Cookie: `SRCHHPGUSR=${adltCookie}CW=1366&CH=768&CC=${att.cc}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1; SRCHUSR=DOB=20250101`,
     };
     const html = await fetchTextWithTimeout(url, 3800, att.ua, extraHeaders);
     if (html) {
@@ -5987,16 +8039,17 @@ async function fetchBingVideos(
   shortsOnly = false,
   limit = 16,
   lang: 'ar' | 'en' = 'ar',
-  _unlock = true
+  safeSearchOff = true
 ): Promise<SerpVideoItem[]> {
   const searchQuery = shortsOnly ? `${query} shorts` : query;
   const videos: SerpVideoItem[] = [];
   const seen = new Set<string>();
 
+  const queryHasArabic = /[\u0600-\u06FF]/.test(query);
   const attempts: Array<{ mkt: string; cc: string; ua: string }> = [
     {
-      mkt: lang === 'en' ? 'en-US' : 'ar-SA',
-      cc: 'US',
+      mkt: lang === 'en' ? 'en-US' : !queryHasArabic && safeSearchOff ? 'en-GB' : 'ar-SA',
+      cc: !queryHasArabic && lang !== 'en' && safeSearchOff ? 'GB' : 'US',
       ua: DESKTOP_CHROME_UA,
     },
     {
@@ -6011,11 +8064,14 @@ async function fetchBingVideos(
     },
   ];
 
+  const adltParam = safeSearchOff ? 'off' : 'strict';
+  const adltCookie = safeSearchOff ? 'ADLT=OFF&' : 'ADLT=STRICT&';
+
   for (const att of attempts) {
     if (videos.length >= limit) break;
-    const url = `https://www.bing.com/videos/asyncv2?q=${encodeURIComponent(searchQuery)}&async=content&first=0&count=${limit}&mkt=${att.mkt}&adlt=off&cc=${att.cc}`;
+    const url = `https://www.bing.com/videos/asyncv2?q=${encodeURIComponent(searchQuery)}&async=content&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}`;
     const extraHeaders = {
-      Cookie: `SRCHHPGUSR=ADLT=OFF&CW=1366&CH=768&CC=${att.cc}; _SS=SID=1; SRCHUSR=DOB=20250101`,
+      Cookie: `SRCHHPGUSR=${adltCookie}CW=1366&CH=768&CC=${att.cc}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1; SRCHUSR=DOB=20250101`,
     };
     const html = await fetchTextWithTimeout(url, 3800, att.ua, extraHeaders);
     if (html) {
@@ -6081,11 +8137,12 @@ async function fetchBingNewsRss(
 async function fetchGoogleNewsRss(
   query: string,
   limit = 8,
-  lang: 'ar' | 'en' = 'ar'
+  lang: 'ar' | 'en' = 'ar',
+  safeSearchOff = true
 ): Promise<SerpWebItem[]> {
   const hl = lang === 'en' ? 'en' : 'ar';
-  const gl = lang === 'en' ? 'US' : 'SA';
-  const ceid = lang === 'en' ? 'US:en' : 'SA:ar';
+  const gl = safeSearchOff ? 'US' : (lang === 'en' ? 'US' : 'SA');
+  const ceid = safeSearchOff ? 'US:en' : (lang === 'en' ? 'US:en' : 'SA:ar');
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
   const xml = await fetchTextWithTimeout(url, 5500);
   if (!xml) return [];
@@ -6170,8 +8227,8 @@ app.get('/api/web-serp', async (req, res) => {
   const allowedTimeSorts = new Set(['all', 'latest', 'day', 'week', 'month', 'year']);
   const timeSort = allowedTimeSorts.has(rawTimeSort) ? rawTimeSort : 'all';
   const dataSaver = req.query.datasaver === '1';
-  const unlock = true;
-  const safeSearchOff = true;
+  const unlock = req.query.unlock !== '0';
+  const safeSearchOff = req.query.safesearch !== 'on';
   const skipAi = req.query.skipAi === '1' || dataSaver;
   const allowedTabs = new Set(['ai', 'all', 'images', 'videos', 'news', 'shorts', 'web', 'books', 'finance']);
   const tab = allowedTabs.has(rawTab) ? rawTab : 'all';
@@ -6184,7 +8241,7 @@ app.get('/api/web-serp', async (req, res) => {
   const effectiveLang: 'ar' | 'en' =
     rawLang === 'en' ? 'en' : rawLang === 'ar' ? 'ar' : hasArabic ? 'ar' : 'en';
   const dir: 'rtl' | 'ltr' = effectiveLang === 'ar' ? 'rtl' : 'ltr';
-  const mkt = effectiveLang === 'en' ? 'en-US' : 'ar-SA';
+  const mkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasArabic ? 'ar-SA' : 'en-GB';
 
   const serpCacheKey = `${rawQuery.toLowerCase()}::${tab}::${effectiveLang}::${timeSort}::${dataSaver ? 'ds1' : 'ds0'}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}`;
   const cachedSerp = serpResponseCache.get(serpCacheKey);
@@ -6209,7 +8266,9 @@ app.get('/api/web-serp', async (req, res) => {
         : timeSort === 'year'
         ? '&qft=+filterui:age-1y'
         : '';
-    const directGatewayUrl = `https://www.bing.com/search?q=${encodeURIComponent(rawQuery)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}${bingAgeParam}`;
+    const directCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasArabic ? 'SA' : 'GB';
+    const directSetLang = hasArabic ? 'ar' : 'en';
+    const directGatewayUrl = `https://www.bing.com/search?q=${encodeURIComponent(rawQuery)}&mkt=${mkt}&cc=${directCc}&setlang=${directSetLang}${safeSearchOff ? '&adlt=off' : ''}${bingAgeParam}`;
 
     const relatedPromise = fetchSuggestQueries(rawQuery, effectiveLang);
     let results: SerpWebItem[] = [];
@@ -6218,16 +8277,16 @@ app.get('/api/web-serp', async (req, res) => {
 
     if (tab === 'images') {
       const [imgData, relVideos] = await Promise.all([
-        fetchBingImagesAndPages(rawQuery, dataSaver ? 16 : 30, effectiveLang, true),
-        dataSaver ? Promise.resolve([]) : fetchBingVideos(rawQuery, false, 8, effectiveLang, true),
+        fetchBingImagesAndPages(rawQuery, dataSaver ? 16 : 30, effectiveLang, safeSearchOff),
+        dataSaver ? Promise.resolve([]) : fetchBingVideos(rawQuery, false, 8, effectiveLang, safeSearchOff),
       ]);
       images = imgData.images;
       results = imgData.pages;
       videos = relVideos;
     } else if (tab === 'videos' || tab === 'shorts') {
       const [vidData, relImgs] = await Promise.all([
-        fetchBingVideos(rawQuery, tab === 'shorts', dataSaver ? 12 : 20, effectiveLang, true),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 12, effectiveLang, true),
+        fetchBingVideos(rawQuery, tab === 'shorts', dataSaver ? 12 : 20, effectiveLang, safeSearchOff),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 12, effectiveLang, safeSearchOff),
       ]);
       videos = vidData;
       images = relImgs.images;
@@ -6235,8 +8294,8 @@ app.get('/api/web-serp', async (req, res) => {
     } else if (tab === 'news') {
       const [bingNews, googleNews, relImgs] = await Promise.all([
         fetchBingNewsRss(rawQuery, dataSaver ? 8 : 10, effectiveLang),
-        fetchGoogleNewsRss(rawQuery, dataSaver ? 6 : 8, effectiveLang),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 10, effectiveLang, true),
+        fetchGoogleNewsRss(rawQuery, dataSaver ? 6 : 8, effectiveLang, safeSearchOff),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 10, effectiveLang, safeSearchOff),
       ]);
       images = relImgs.images;
       const seen = new Set<string>();
@@ -6255,7 +8314,7 @@ app.get('/api/web-serp', async (req, res) => {
           : `${rawQuery} سعر سهم مال أخبار مالية`;
       const [bingNews, imgPages] = await Promise.all([
         fetchBingNewsRss(financeQuery, 8, effectiveLang),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(financeQuery, 10, effectiveLang, true),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(financeQuery, 10, effectiveLang, safeSearchOff),
       ]);
       images = imgPages.images;
       const seen = new Set<string>();
@@ -6266,17 +8325,23 @@ app.get('/api/web-serp', async (req, res) => {
         }
       }
     } else {
-      // 'all', 'ai', 'web' — aggregate verified direct official site + multi-market Bing + News (prioritized for newest-first) + Wikipedia in parallel
+      // 'all', 'ai', 'web' — aggregate direct site + Bing + DuckDuckGo (unfiltered) + Brave fallback + News + Wikipedia
       const includeNews = tab === 'all' || tab === 'ai' || timeSort !== 'all';
-      const [directSite, bingOrganic, wikiDdg, bingImgPages, bingNews, googleNews, bingVideos] = await Promise.all([
+      const [directSite, bingOrganic, ddgOrganic, wikiDdg, bingImgPages, bingNews, googleNews, bingVideos] = await Promise.all([
         fetchDirectSiteMatch(rawQuery, effectiveLang),
-        fetchBingWebResults(rawQuery, dataSaver ? 10 : 14, effectiveLang, true, timeSort),
+        fetchBingWebResults(rawQuery, dataSaver ? 10 : 14, effectiveLang, safeSearchOff, timeSort),
+        !dataSaver ? fetchDuckDuckGoWebResults(rawQuery, 10, effectiveLang, safeSearchOff, timeSort) : Promise.resolve([]),
         fetchLiveWebSources(rawQuery),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 16, effectiveLang, true),
+        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 16, effectiveLang, safeSearchOff),
         includeNews ? fetchBingNewsRss(rawQuery, timeSort !== 'all' ? 8 : 5, effectiveLang) : Promise.resolve([]),
-        timeSort !== 'all' ? fetchGoogleNewsRss(rawQuery, 8, effectiveLang) : Promise.resolve([]),
-        !dataSaver && (tab === 'all' || tab === 'web') ? fetchBingVideos(rawQuery, false, 10, effectiveLang, true) : Promise.resolve([]),
+        timeSort !== 'all' ? fetchGoogleNewsRss(rawQuery, 8, effectiveLang, safeSearchOff) : Promise.resolve([]),
+        !dataSaver && (tab === 'all' || tab === 'web') ? fetchBingVideos(rawQuery, false, 10, effectiveLang, safeSearchOff) : Promise.resolve([]),
       ]);
+
+      let braveOrganic: SerpWebItem[] = [];
+      if (bingOrganic.length + ddgOrganic.length < 4 && !dataSaver) {
+        braveOrganic = await fetchBraveWebResults(rawQuery, 10, effectiveLang, safeSearchOff, timeSort);
+      }
 
       images = bingImgPages.images.slice(0, dataSaver ? 8 : 16);
       videos = bingVideos.slice(0, dataSaver ? 6 : 10);
@@ -6297,6 +8362,12 @@ app.get('/api/web-serp', async (req, res) => {
       }
       for (const org of bingOrganic) {
         pushUnique(org);
+      }
+      for (const ddgItem of ddgOrganic) {
+        pushUnique(ddgItem);
+      }
+      for (const braveItem of braveOrganic) {
+        pushUnique(braveItem);
       }
       if (directSite && timeSort !== 'all') {
         pushUnique(directSite);

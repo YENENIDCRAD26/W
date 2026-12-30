@@ -11,9 +11,11 @@ import {
   Cpu,
   Zap,
   Search,
-  X
+  X,
+  Mail,
 } from 'lucide-react';
 import { ActiveView } from '../types/browser';
+import { useAuth } from './AuthProvider';
 
 interface SidebarProps {
   currentView: ActiveView;
@@ -32,6 +34,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   cpuUsage,
   onCloseMobile,
 }) => {
+  const { user, openAccountModal } = useAuth();
+  const initials = (user?.displayName || user?.email || 'G').trim().charAt(0).toUpperCase();
   const menuItems = [
     {
       id: 'dashboard' as ActiveView,
@@ -98,24 +102,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="w-64 h-full bg-[#0f172a] border-r lg:border-r-0 lg:border-l border-slate-800/80 flex flex-col justify-between select-none shrink-0">
       <div className="overflow-y-auto flex-1">
-        {/* User Profile Card */}
+        {/* User Profile Card (Google / Gmail Account) */}
         <div className="p-4 border-b border-slate-800/80 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={openAccountModal}
+            className="flex items-center gap-3 min-w-0 flex-1 text-right hover:opacity-90 transition"
+          >
             <div className="relative shrink-0">
-              <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-sky-500 to-indigo-600 flex items-center justify-center text-white font-bold text-sm shadow-md">
-                AL
-              </div>
-              <span className="absolute bottom-0 left-0 w-3 h-3 bg-emerald-500 border-2 border-[#0f172a] rounded-full" />
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || user.email || 'Google'}
+                  className="w-10 h-10 rounded-full object-cover shadow-md border border-sky-400/50"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-[#4285F4] via-[#34A853] to-[#FBBC05] flex items-center justify-center text-white font-bold text-sm shadow-md">
+                  {user ? initials : <Mail className="w-4 h-4" />}
+                </div>
+              )}
+              <span
+                className={`absolute bottom-0 left-0 w-3 h-3 border-2 border-[#0f172a] rounded-full ${
+                  user ? 'bg-emerald-500' : 'bg-amber-400'
+                }`}
+              />
             </div>
             <div className="flex-1 min-w-0">
               <h2 className="text-sm font-semibold text-slate-100 truncate">
-                الملف الشخصي: العمل
+                {user ? user.displayName || 'حساب Google' : 'تسجيل الدخول بـ Gmail'}
               </h2>
-              <span className="inline-block mt-0.5 text-[10px] font-mono px-2 py-0.5 bg-sky-950/70 text-sky-400 rounded-full border border-sky-800/40 truncate max-w-full">
-                Alaghalab_mazanweep (PWA)
+              <span
+                dir={user?.email ? 'ltr' : 'rtl'}
+                className="inline-block mt-0.5 text-[10px] font-mono px-2 py-0.5 bg-sky-950/70 text-sky-400 rounded-full border border-sky-800/40 truncate max-w-full"
+              >
+                {user?.email || 'اختر جيميل الهاتف'}
               </span>
             </div>
-          </div>
+          </button>
           {onCloseMobile && (
             <button
               onClick={onCloseMobile}

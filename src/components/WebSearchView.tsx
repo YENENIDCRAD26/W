@@ -16,6 +16,8 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  ArrowRight,
+  ArrowLeft,
   MoreVertical,
   Play,
   Sun,
@@ -36,6 +38,13 @@ import {
   FileText,
   Maximize2,
   Minimize2,
+  Bell,
+  LayoutGrid,
+  Plus,
+  ArrowUpLeft,
+  ListFilter,
+  Eye,
+  RotateCw,
 } from 'lucide-react';
 import {
   WebSearchResult,
@@ -50,6 +59,14 @@ import {
 import { classifySiteUrl } from '../utils/siteClassifier';
 import { apiUrl } from '../utils/apiBase';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
+import { useAuth } from './AuthProvider';
+import {
+  isProbablyUrl,
+  normalizeExternalUrl,
+  readSafeSearchOff,
+  writeSafeSearchOff,
+  SETTINGS_CHANGED_EVENT,
+} from '../utils/urlHelpers';
 
 interface WebSearchViewProps {
   initialQuery?: string;
@@ -66,6 +83,14 @@ interface WebSearchViewProps {
   globalTheme?: 'dark' | 'light';
   onToggleGlobalTheme?: () => void;
   dataSaverEnabled?: boolean;
+  onOpenSettings?: () => void;
+  onOpenPrivacy?: () => void;
+  onScrollDirectionChange?: (dir: 'up' | 'down') => void;
+  onInputFocusChange?: (focused: boolean) => void;
+  searchDraft?: string;
+  onDraftChange?: (draft: string) => void;
+  onClearDraft?: () => void;
+  onRegisterBackHandler?: (fn: () => boolean) => () => void;
 }
 
 type SearchLangMode = 'auto' | 'ar' | 'en';
@@ -152,10 +177,15 @@ function getDirectEngines(
       id: 'bing',
       label: lang === 'en' ? 'Bing Live' : 'Bing مباشر',
       isOnion: false,
-      buildUrl: (q: string) =>
-        q
-          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}${bingTime}`
-          : `https://www.bing.com/?mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`,
+      buildUrl: (q: string) => {
+        const hasAr = /[\u0600-\u06FF]/.test(q);
+        const bingMkt = lang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+        const bingCc = lang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+        const bingSetLang = lang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+        return q
+          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}${bingTime}`
+          : `https://www.bing.com/?mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
+      },
     },
     {
       id: 'yandex',
@@ -179,8 +209,8 @@ function getDirectEngines(
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}${safeSearchOff ? '&safe=off' : ''}${googleTime}`
-          : `https://www.google.com/?hl=${lang}${safeSearchOff ? '&safe=off' : ''}`,
+          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}&safe=${safeSearchOff ? 'off' : 'active'}${googleTime}`
+          : `https://www.google.com/?hl=${lang}&safe=${safeSearchOff ? 'off' : 'active'}`,
     },
     {
       id: 'ddg',
@@ -575,7 +605,16 @@ const ProxyResilientImg: React.FC<{
   className?: string;
   unlocked?: boolean;
   preferProxy?: boolean;
-}> = ({ primaryUrl, fallbackUrl, alt, className = '', unlocked = true, preferProxy = true }) => {
+  isVideo?: boolean;
+}> = ({
+  primaryUrl,
+  fallbackUrl,
+  alt,
+  className = '',
+  unlocked = true,
+  preferProxy = true,
+  isVideo = false,
+}) => {
   const candidates = React.useMemo(() => {
     const list: string[] = [];
     const push = (u?: string) => {
@@ -597,28 +636,47 @@ const ProxyResilientImg: React.FC<{
   }, [primaryUrl, fallbackUrl, unlocked, preferProxy]);
 
   const [idx, setIdx] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+
   useEffect(() => {
     setIdx(0);
+    setLoaded(false);
   }, [primaryUrl, fallbackUrl, unlocked]);
 
   if (!candidates.length || idx >= candidates.length) {
     return (
-      <div className="w-full h-full flex items-center justify-center bg-slate-800/40 text-slate-400">
-        <ImageIcon className="w-6 h-6 opacity-60" />
+      <div className="w-full h-full flex flex-col items-center justify-center gap-1 bg-slate-800/50 text-slate-400">
+        {isVideo ? (
+          <Video className="w-6 h-6 opacity-70" />
+        ) : (
+          <ImageIcon className="w-6 h-6 opacity-60" />
+        )}
       </div>
     );
   }
 
   return (
-    <img
-      src={candidates[idx]}
-      alt={alt}
-      loading="lazy"
-      decoding="async"
-      referrerPolicy="no-referrer"
-      onError={() => setIdx((prev) => prev + 1)}
-      className={className}
-    />
+    <div className="relative w-full h-full">
+      {!loaded && (
+        <div
+          className="absolute inset-0 bg-slate-700/25 animate-pulse pointer-events-none"
+          aria-hidden="true"
+        />
+      )}
+      <img
+        src={candidates[idx]}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => {
+          setLoaded(false);
+          setIdx((prev) => prev + 1);
+        }}
+        className={`${className} transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+      />
+    </div>
   );
 };
 
@@ -637,7 +695,16 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   globalTheme,
   onToggleGlobalTheme,
   dataSaverEnabled = false,
+  onOpenSettings,
+  onOpenPrivacy,
+  onScrollDirectionChange,
+  onInputFocusChange,
+  searchDraft = '',
+  onDraftChange,
+  onClearDraft,
+  onRegisterBackHandler,
 }) => {
+  const { user: authUser, openAccountModal } = useAuth();
   const [langMode, setLangMode] = useState<SearchLangMode>(() => {
     try {
       const saved = localStorage.getItem('alaghalab_web_lang_v1');
@@ -645,10 +712,10 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     } catch {
       // ignore
     }
-    return 'auto';
+    return 'ar';
   });
   const [manualUnlocked, setManualUnlocked] = useState<boolean>(true);
-  const [safeSearchOff, setSafeSearchOff] = useState<boolean>(true);
+  const [safeSearchOff, setSafeSearchOff] = useState<boolean>(() => readSafeSearchOff());
   const [timeSort, setTimeSort] = useState<TimeSortFilter>('latest');
   const [networkIps, setNetworkIps] = useState<{ ipv4: string | null; ipv6: string | null }>({
     ipv4: null,
@@ -663,7 +730,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   });
   const [translatedSerpMap, setTranslatedSerpMap] = useState<Record<string, string>>({});
   const [isTranslatingSerp, setIsTranslatingSerp] = useState(false);
-  const [queryInput, setQueryInput] = useState(initialQuery || activeResult?.query || '');
+  const [queryInput, setQueryInput] = useState(initialQuery || activeResult?.query || searchDraft || '');
   const [committedQuery, setCommittedQuery] = useState(initialQuery || activeResult?.query || '');
   const [activeTab, setActiveTab] = useState<SerpTab>('all');
   const [serpCache, setSerpCache] = useState<Record<string, WebSerpResponse>>({});
@@ -684,6 +751,13 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [activeVideo, setActiveVideo] = useState<SerpVideoResult | null>(null);
   const [activeImage, setActiveImage] = useState<SerpImageResult | null>(null);
+  const [previewSite, setPreviewSite] = useState<{
+    url: string;
+    title: string;
+    domain?: string;
+    reloadKey: number;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [relatedMediaMap, setRelatedMediaMap] = useState<
     Record<string, { images: SerpImageResult[]; videos: SerpVideoResult[] }>
   >({});
@@ -728,9 +802,80 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   );
 
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<any>(null);
   const activeFetchRef = useRef<AbortController | null>(null);
   const attemptedKeyRef = useRef<string>('');
+  const isComposingRef = useRef<boolean>(false);
+  const lastScrollTopRef = useRef<number>(0);
+  const suggestCacheRef = useRef<Map<string, { items: string[]; expiresAt: number }>>(new Map());
+  const [homeSuggestions, setHomeSuggestions] = useState<string[]>([]);
+  const [isLoadingHomeSuggestions, setIsLoadingHomeSuggestions] = useState(false);
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const [showPlusMenu, setShowPlusMenu] = useState(false);
+  const [showAppsMenu, setShowAppsMenu] = useState(false);
+
+  // 300ms Debounced Draft Persistence + Cached Autocomplete suggestions (paused while composing)
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      if (isComposingRef.current) return;
+      if (!committedQuery || queryInput !== committedQuery) {
+        if (onDraftChange) {
+          onDraftChange(queryInput);
+        } else {
+          try {
+            if (queryInput) sessionStorage.setItem('alaghalab_search_draft_v1', queryInput);
+            else sessionStorage.removeItem('alaghalab_search_draft_v1');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (committedQuery) {
+        setHomeSuggestions([]);
+        return;
+      }
+      const trimmed = queryInput.trim();
+      if (!trimmed) {
+        setHomeSuggestions([]);
+        setIsLoadingHomeSuggestions(false);
+        return;
+      }
+      const cacheKey = trimmed.toLowerCase();
+      const cached = suggestCacheRef.current.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        setHomeSuggestions(cached.items);
+        setIsLoadingHomeSuggestions(false);
+        return;
+      }
+      setIsLoadingHomeSuggestions(true);
+      try {
+        const res = await fetch(`/api/search/suggest?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const items = Array.isArray(data.suggestions) ? data.suggestions.slice(0, 6) : [];
+          if (suggestCacheRef.current.size >= 40) {
+            const oldestKey = suggestCacheRef.current.keys().next().value;
+            if (oldestKey) suggestCacheRef.current.delete(oldestKey);
+          }
+          suggestCacheRef.current.set(cacheKey, { items, expiresAt: Date.now() + 5 * 60 * 1000 });
+          setHomeSuggestions(items);
+        }
+      } catch {
+        // ignore
+      } finally {
+        setIsLoadingHomeSuggestions(false);
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [queryInput, committedQuery, onDraftChange]);
 
   const handleChangeLangMode = (mode: SearchLangMode) => {
     setLangMode(mode);
@@ -760,15 +905,69 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const handleToggleSafeSearchOff = (forceValue?: boolean) => {
     const next = typeof forceValue === 'boolean' ? forceValue : !safeSearchOff;
     setSafeSearchOff(next);
-    try {
-      localStorage.setItem('alaghalab_safesearch_off_v1', next ? '1' : '0');
-    } catch {
-      // ignore
-    }
+    writeSafeSearchOff(next);
     if (committedQuery) {
       fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, next);
     }
   };
+
+  useEffect(() => {
+    const syncSafe = () => setSafeSearchOff(readSafeSearchOff());
+    window.addEventListener(SETTINGS_CHANGED_EVENT, syncSafe);
+    window.addEventListener('storage', syncSafe);
+    return () => {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, syncSafe);
+      window.removeEventListener('storage', syncSafe);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewSite || !previewLoading) return;
+    const tmr = window.setTimeout(() => setPreviewLoading(false), 5000);
+    return () => window.clearTimeout(tmr);
+  }, [previewSite, previewLoading]);
+
+  const searchBackRef = React.useRef<() => boolean>(() => false);
+  searchBackRef.current = () => {
+    if (previewSite) {
+      setPreviewSite(null);
+      return true;
+    }
+    if (activeVideo) {
+      setActiveVideo(null);
+      return true;
+    }
+    if (activeImage) {
+      setImageZoomed(false);
+      setActiveImage(null);
+      return true;
+    }
+    if (showPlusMenu) {
+      setShowPlusMenu(false);
+      return true;
+    }
+    if (showAppsMenu) {
+      setShowAppsMenu(false);
+      return true;
+    }
+    if (showGatewayBar) {
+      setShowGatewayBar(false);
+      return true;
+    }
+    if (committedQuery) {
+      setCommittedQuery('');
+      setQueryInput('');
+      setSerpError(null);
+      if (onClearDraft) onClearDraft();
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    return onRegisterBackHandler(() => searchBackRef.current());
+  }, [onRegisterBackHandler]);
 
   useEffect(() => {
     fetch('/api/network-routes')
@@ -849,6 +1048,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
 
   // Sync incoming initialQuery from App / SearchOverlay / BrowserChrome and fetch on remount if needed
   useEffect(() => {
+    if (isComposingRef.current) return;
     const incoming = (initialQuery || activeResult?.query || '').trim();
     if (!incoming) return;
     const ssTag = safeSearchOff ? 'ss0' : 'ss1';
@@ -892,10 +1092,18 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const executeSearch = (raw: string, tabOverride?: SerpTab) => {
     const clean = raw.trim();
     if (!clean) return;
+    isComposingRef.current = false;
+    setHomeSuggestions([]);
+    if (isProbablyUrl(clean) && onOpenUrlDirect) {
+      if (onClearDraft) onClearDraft();
+      onOpenUrlDirect(normalizeExternalUrl(clean), clean);
+      return;
+    }
     const targetTab = tabOverride || activeTab;
     setQueryInput(clean);
     setCommittedQuery(clean);
     setOverviewExpanded(false);
+    if (onClearDraft) onClearDraft();
     if (tabOverride) setActiveTab(tabOverride);
     onSearch(clean);
     fetchSerpData(clean, targetTab);
@@ -941,16 +1149,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     : '';
   const cachedAll = fallbackAllKey ? serpCache[fallbackAllKey] : undefined;
 
-  const effectiveLang: 'ar' | 'en' =
-    langMode === 'ar' || langMode === 'en'
-      ? langMode
-      : currentSerp?.lang === 'en' || currentSerp?.lang === 'ar'
-      ? currentSerp.lang
-      : committedQuery
-      ? ARABIC_CHAR_RE.test(committedQuery)
-        ? 'ar'
-        : 'en'
-      : 'ar';
+  const effectiveLang: 'ar' | 'en' = langMode === 'en' ? 'en' : 'ar';
   const serpDir: 'rtl' | 'ltr' = effectiveLang === 'ar' ? 'rtl' : 'ltr';
   const isRtl = serpDir === 'rtl';
   const alignCls = isRtl ? 'text-right' : 'text-left';
@@ -1348,9 +1547,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               type="button"
               onClick={() => handleOpenLiveUrl(item.url, item.title)}
               dir="auto"
-              className={`text-[18px] leading-snug font-medium block w-full ${
-                ARABIC_CHAR_RE.test(displayTitle) ? 'text-right' : isRtl ? 'text-left' : 'text-left'
-              } ${linkTitleCls}`}
+              className={`text-[18px] leading-snug font-medium block w-full text-start ${linkTitleCls}`}
             >
               {displayTitle}
             </button>
@@ -1368,8 +1565,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               </div>
             )}
 
-            {siteClass.requiresNotice && siteClass.category !== 'web' && (
-              <div className="mt-1 flex items-center gap-1.5">
+            {(siteClass.requiresNotice && siteClass.category !== 'web') && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 <span
                   className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
                     siteClass.category === 'adult'
@@ -1396,7 +1593,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
 
             <p
               dir="auto"
-              className={`mt-1 text-[13.5px] leading-relaxed line-clamp-3 ${mutedText}`}
+              className={`mt-1 text-[13.5px] leading-relaxed line-clamp-3 text-start ${mutedText}`}
             >
               {item.date && (
                 <span className={isLightTheme ? 'text-[#5f6368] font-medium' : 'text-slate-300 font-medium'}>
@@ -1406,36 +1603,69 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               {displaySnippet}
             </p>
 
-            {fileCat && (
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {/* Real direct website actions: Live Preview + Open Full */}
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewLoading(true);
+                  setPreviewSite({
+                    url: item.url,
+                    title: displayTitle || item.domain,
+                    domain: item.domain,
+                    reloadKey: Date.now(),
+                  });
+                }}
+                className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
+                  isLightTheme
+                    ? 'bg-[#f8f9fa] border-[#dadce0] text-[#202124] hover:bg-[#e8f0fe] hover:border-[#aecbfa] hover:text-[#1a73e8]'
+                    : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-sky-500/70 hover:text-sky-300'
+                }`}
+              >
+                <Eye className="w-3 h-3 shrink-0" />
+                <span>{effectiveLang === 'en' ? 'Live Preview' : 'معاينة مباشرة'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenLiveUrl(item.url, item.title)}
+                className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
+                  isLightTheme
+                    ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                    : 'bg-sky-950/60 border-sky-700/60 text-sky-300 hover:bg-sky-900/60'
+                }`}
+              >
+                <Globe className="w-3 h-3 shrink-0" />
+                <span>{effectiveLang === 'en' ? 'Open Site' : 'فتح الموقع'}</span>
+              </button>
+              {fileCat && (
                 <button
                   type="button"
                   onClick={() => handleOpenLiveUrl(item.url, item.title)}
                   className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
                     isLightTheme
-                      ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
-                      : 'bg-sky-950/60 border-sky-700/60 text-sky-300 hover:bg-sky-900/60'
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                      : 'bg-indigo-950/60 border-indigo-700/60 text-indigo-300 hover:bg-indigo-900/60'
                   }`}
                 >
                   <FileText className="w-3 h-3" />
                   <span>{t.quickDocPreview}</span>
                 </button>
-                {onSaveDownload && (
-                  <button
-                    type="button"
-                    onClick={() => onSaveDownload(item.url, guessFileName, fileCat)}
-                    className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
-                      isLightTheme
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
-                        : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/60'
-                    }`}
-                  >
-                    <Download className="w-3 h-3" />
-                    <span>{t.downloadMedia}</span>
-                  </button>
-                )}
-              </div>
-            )}
+              )}
+              {fileCat && onSaveDownload && (
+                <button
+                  type="button"
+                  onClick={() => onSaveDownload(item.url, guessFileName, fileCat)}
+                  className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
+                    isLightTheme
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                      : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/60'
+                  }`}
+                >
+                  <Download className="w-3 h-3" />
+                  <span>{t.downloadMedia}</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {item.thumbnail && (activeTab === 'books' || item.source === 'book') && (
@@ -1462,34 +1692,72 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
 
   return (
     <div dir={serpDir} className={`flex-1 flex flex-col min-h-0 overflow-hidden ${alignCls} ${bgPage}`}>
-      {/* Sticky Google-style Mobile/Desktop SERP Header */}
+      {/* Sticky Google-style Mobile/Desktop SERP Header (only shown during active search results) */}
+      {(committedQuery || loading) && (
       <header className={`sticky top-0 z-20 border-b ${bgHeader} shrink-0`}>
-        <div className="max-w-4xl mx-auto px-3 sm:px-4 pt-2.5 pb-0 space-y-2">
-          {/* Top Brand + Controls Row */}
+        <div className="max-w-4xl mx-auto px-3 sm:px-4 pt-2 pb-0 space-y-1.5">
+          {/* Top Brand + Back + Controls Row */}
           <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
-            <button
-              type="button"
-              onClick={() => setShowGatewayBar((v) => !v)}
-              className={`px-2.5 py-1.5 rounded-xl border transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap ${
-                showGatewayBar
-                  ? 'bg-sky-600/20 border-sky-500/50 text-sky-300'
-                  : isLightTheme
-                  ? 'border-slate-200 text-[#444746] hover:bg-slate-100'
-                  : 'border-slate-700/80 bg-slate-800/70 text-slate-200 hover:bg-slate-800'
-              }`}
-              title={t.gatewayTooltip}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t.gatewayBtn}</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  isComposingRef.current = false;
+                  setCommittedQuery('');
+                  setQueryInput('');
+                  setSerpError(null);
+                  setHomeSuggestions([]);
+                  if (onClearDraft) onClearDraft();
+                  else {
+                    try {
+                      sessionStorage.removeItem('alaghalab_search_draft_v1');
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }}
+                className={`h-8 px-2.5 rounded-full border transition inline-flex items-center gap-1 text-xs font-bold shrink-0 active:scale-95 ${
+                  isLightTheme
+                    ? 'bg-[#f8f9fa] border-[#dadce0] text-[#111111] hover:bg-[#e8eaed]'
+                    : 'bg-slate-800/90 border-slate-700 text-slate-100 hover:bg-slate-700'
+                }`}
+                title={effectiveLang === 'en' ? 'Back to Search Home' : 'تراجع إلى نافذة البحث'}
+                aria-label={effectiveLang === 'en' ? 'Back to Search Home' : 'تراجع إلى نافذة البحث'}
+              >
+                {effectiveLang === 'en' ? (
+                  <ArrowLeft className="w-4 h-4" />
+                ) : (
+                  <ArrowRight className="w-4 h-4" />
+                )}
+                <span>{effectiveLang === 'en' ? 'Back' : 'تراجع'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowGatewayBar((v) => !v)}
+                className={`h-8 px-2.5 rounded-full border transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap ${
+                  showGatewayBar
+                    ? 'bg-sky-600/20 border-sky-500/50 text-sky-300'
+                    : isLightTheme
+                    ? 'border-slate-200 text-[#444746] hover:bg-slate-100'
+                    : 'border-slate-700/80 bg-slate-800/70 text-slate-200 hover:bg-slate-800'
+                }`}
+                title={t.gatewayTooltip}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.gatewayBtn}</span>
+              </button>
+            </div>
 
             {/* Clean Wordmark */}
             <button
               type="button"
               onClick={() => {
+                isComposingRef.current = false;
                 setCommittedQuery('');
                 setQueryInput('');
                 setSerpError(null);
+                if (onClearDraft) onClearDraft();
               }}
               className="text-[22px] font-extrabold tracking-tight select-none flex items-center gap-0.5 shrink-0"
               dir="ltr"
@@ -1620,22 +1888,49 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               </button>
 
               <input
+                ref={searchInputRef}
                 type="text"
                 value={queryInput}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  setQueryInput((e.currentTarget as HTMLInputElement).value);
+                }}
                 onChange={(e) => setQueryInput(e.target.value)}
+                onFocus={() => onInputFocusChange?.(true)}
+                onBlur={() => onInputFocusChange?.(false)}
                 placeholder={t.searchPlaceholder}
                 dir="auto"
                 autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 enterKeyHint="search"
-                className={`flex-1 min-w-0 bg-transparent outline-none text-[15px] ${
-                  isLightTheme ? 'text-[#202124] placeholder-[#70757a]' : 'text-slate-100 placeholder-slate-400'
+                className={`flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] ${
+                  isLightTheme
+                    ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
+                    : 'text-slate-100 caret-sky-400 placeholder-slate-400'
                 }`}
               />
 
               {queryInput && (
                 <button
                   type="button"
-                  onClick={() => setQueryInput('')}
+                  onClick={() => {
+                    isComposingRef.current = false;
+                    setQueryInput('');
+                    if (onClearDraft) onClearDraft();
+                    else {
+                      try {
+                        sessionStorage.removeItem('alaghalab_search_draft_v1');
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    searchInputRef.current?.focus();
+                  }}
                   className={`p-1 rounded-full transition shrink-0 ${
                     isLightTheme ? 'text-[#5f6368] hover:bg-slate-100' : 'text-slate-400 hover:bg-slate-700'
                   }`}
@@ -1747,9 +2042,10 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             </div>
           )}
 
-          {/* Compact Scrollable Category Tabs + Newest-First Time Filter */}
+          {/* Compact Scrollable Category Tabs + SafeSearch Status + Newest-First Time Filter */}
           <nav
-            className="flex items-center gap-3 overflow-x-auto no-scrollbar pt-0"
+            dir={serpDir}
+            className="flex items-center gap-3 overflow-x-auto no-scrollbar scroll-smooth snap-x px-0.5 pe-4 pt-0"
             aria-label={t.tabsAria}
           >
             {tabsList.map((tab) => {
@@ -1759,7 +2055,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => handleSelectTab(tab.id)}
-                  className={`relative pb-1.5 pt-0.5 text-[12.5px] whitespace-nowrap transition shrink-0 ${
+                  className={`relative snap-start pb-1.5 pt-0.5 text-[12.5px] whitespace-nowrap transition shrink-0 ${
                     isActive
                       ? isLightTheme
                         ? 'font-bold text-[#1f1f1f]'
@@ -1780,6 +2076,26 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                 </button>
               );
             })}
+
+            <span className="h-3.5 w-px bg-slate-500/30 shrink-0" aria-hidden="true" />
+
+            {/* Explicit SafeSearch status indicator inside RTL/LTR strip */}
+            <button
+              type="button"
+              onClick={() => handleToggleSafeSearchOff()}
+              className={`shrink-0 snap-start px-2 py-0.5 rounded-full border text-[10.5px] font-bold whitespace-nowrap transition ${
+                safeSearchOff
+                  ? isLightTheme
+                    ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                    : 'bg-amber-950/60 border-amber-700/70 text-amber-300 hover:bg-amber-900/60'
+                  : isLightTheme
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                  : 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-900/60'
+              }`}
+              title={t.safeSearchTooltip}
+            >
+              {safeSearchOff ? 'safe=off' : 'safe=active'}
+            </button>
 
             <span className="h-3.5 w-px bg-slate-500/30 shrink-0" aria-hidden="true" />
 
@@ -1814,144 +2130,634 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           </nav>
         </div>
       </header>
+      )}
 
-      {/* Scrollable Main Results Body */}
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-4xl mx-auto pb-12">
-          {/* Empty Home State (when no query has been searched yet) */}
-          {!committedQuery && !loading && (
-            <div className="px-4 py-6 space-y-6">
-              <div className="text-center space-y-1.5">
-                <p className={`text-sm ${mutedText}`}>{t.homeSubtitle}</p>
-              </div>
+      {/* Exact Pure-White Google Home Viewport (matching reference screenshot 100%) */}
+      {!committedQuery && !loading ? (
+        <div
+          className={`flex-1 flex flex-col min-h-0 overflow-y-auto ${
+            isLightTheme ? 'bg-white text-[#202124]' : 'bg-[#0b101d] text-slate-100'
+          }`}
+          onClick={() => {
+            if (showPlusMenu) setShowPlusMenu(false);
+            if (showAppsMenu) setShowAppsMenu(false);
+          }}
+        >
+          {/* Reference Google Web Header Row */}
+          <div className="flex items-center justify-between px-4 pt-3 pb-2 shrink-0">
+            {/* Start side (Right in RTL): Labs/List icon + All (active blue underline) + Images */}
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowPlusMenu((v) => !v);
+                  setShowAppsMenu(false);
+                }}
+                className={`p-1.5 rounded-full transition ${
+                  isLightTheme ? 'text-[#444746] hover:bg-[#f1f3f4]' : 'text-slate-300 hover:bg-slate-800'
+                }`}
+                title="أدوات وبوابات المحركات"
+              >
+                <ListFilter className="w-5 h-5" />
+              </button>
 
-              {/* Direct Engine Shortcuts (Grouped: Web Engines & Tor .onion Engines) */}
-              {onOpenUrlDirect && (
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <h3 className={`text-xs font-bold ${mutedText}`}>
-                      {effectiveLang === 'en' ? 'Direct Web Engines' : 'محركات الويب المباشرة'}
-                    </h3>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                      {directEngines
-                        .filter((eng) => !eng.isOnion)
-                        .map((eng) => (
-                          <button
-                            key={eng.id}
-                            type="button"
-                            onClick={() => onOpenUrlDirect(eng.buildUrl(''), eng.label)}
-                            className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap ${
-                              isLightTheme
-                                ? 'bg-[#f8f9fa] border-[#dadce0] text-[#1f1f1f] hover:bg-blue-50 hover:border-blue-300'
-                                : 'bg-[#0f172a] border-slate-800 text-slate-100 hover:bg-slate-800 hover:border-sky-500/60'
-                            }`}
-                          >
-                            <Globe className="w-3.5 h-3.5 shrink-0 text-sky-400" />
-                            <span className="truncate">{eng.label}</span>
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className={`text-xs font-bold ${mutedText}`}>
-                        {effectiveLang === 'en' ? 'Tor Network Engines (.onion)' : 'محركات شبكة Tor (.onion)'}
-                      </h3>
-                      <span className={`text-[11px] ${mutedText}`}>
-                        {effectiveLang === 'en' ? 'Opens via Tor notice / Ahmia' : 'تعمل عبر بوابة Ahmia أو متصفح Tor'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                      {directEngines
-                        .filter((eng) => eng.isOnion)
-                        .map((eng) => (
-                          <button
-                            key={eng.id}
-                            type="button"
-                            onClick={() => onOpenUrlDirect(eng.buildUrl(''), eng.label)}
-                            className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-1.5 transition whitespace-nowrap ${
-                              isLightTheme
-                                ? 'bg-purple-50/70 border-purple-200 text-purple-900 hover:bg-purple-100'
-                                : 'bg-[#141226] border-purple-800/50 text-purple-100 hover:bg-purple-950/60 hover:border-purple-500/60'
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5 min-w-0">
-                              <Globe className="w-3.5 h-3.5 shrink-0 text-purple-400" />
-                              <span className="truncate">{eng.label}</span>
-                            </span>
-                            <span className="text-[10px] font-medium text-purple-300 shrink-0">Tor</span>
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Popular Queries */}
-              <div className="space-y-2">
-                <h3 className={`text-xs font-bold ${mutedText}`}>{t.quickTopicsTitle}</h3>
-                <div className={`rounded-2xl border overflow-hidden divide-y ${bgCard} ${dividerCls}`}>
-                  {quickTopics.map((topic) => (
-                    <button
-                      key={topic}
-                      type="button"
-                      onClick={() => executeSearch(topic, 'all')}
-                      className={`w-full px-4 py-3 flex items-center justify-between text-[14px] transition ${alignCls} ${
-                        isLightTheme ? 'hover:bg-[#f8f9fa]' : 'hover:bg-slate-800/60'
+              <div className="flex items-center gap-5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('all')}
+                  className={`relative pb-2 pt-1 text-[13px] font-bold transition whitespace-nowrap ${
+                    activeTab !== 'images'
+                      ? isLightTheme
+                        ? 'text-[#1a73e8]'
+                        : 'text-sky-400'
+                      : isLightTheme
+                      ? 'text-[#5f6368] hover:text-[#202124]'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {effectiveLang === 'en' ? 'All' : 'الكل'}
+                  {activeTab !== 'images' && (
+                    <span
+                      className={`absolute inset-x-0 bottom-0 h-[2.5px] rounded-full ${
+                        isLightTheme ? 'bg-[#1a73e8]' : 'bg-sky-400'
                       }`}
-                    >
-                      <span className="font-medium" dir="auto">{topic}</span>
-                      <div
-                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-                          isLightTheme ? 'bg-[#f1f3f4] text-[#5f6368]' : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        <Search className="w-4 h-4" />
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
+                    />
+                  )}
+                </button>
 
-              {/* Search History */}
-              {searchHistory.length > 0 && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h3 className={`text-xs font-bold flex items-center gap-1.5 ${mutedText}`}>
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>{t.historyTitle}</span>
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={onClearHistory}
-                      className="text-[11px] text-rose-500 hover:underline flex items-center gap-1"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      <span>{t.clearHistory}</span>
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {searchHistory.map((item, idx) => (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('images')}
+                  className={`relative pb-2 pt-1 text-[13px] font-semibold transition whitespace-nowrap ${
+                    activeTab === 'images'
+                      ? isLightTheme
+                        ? 'text-[#1a73e8]'
+                        : 'text-sky-400'
+                      : isLightTheme
+                      ? 'text-[#5f6368] hover:text-[#202124]'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {effectiveLang === 'en' ? 'Images' : 'صور'}
+                  {activeTab === 'images' && (
+                    <span
+                      className={`absolute inset-x-0 bottom-0 h-[2.5px] rounded-full ${
+                        isLightTheme ? 'bg-[#1a73e8]' : 'bg-sky-400'
+                      }`}
+                    />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* End side (Left in RTL): Unfiltered toggle pill + Notifications Bell + 9-dot Apps Grid + Avatar */}
+            <div className="flex items-center gap-1.5 relative">
+              <button
+                type="button"
+                onClick={() => handleToggleSafeSearchOff()}
+                title={t.safeSearchTooltip}
+                className={`h-7 px-2.5 rounded-full border text-[10.5px] font-bold flex items-center gap-1 transition whitespace-nowrap ${
+                  safeSearchOff
+                    ? isLightTheme
+                      ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                      : 'bg-amber-600/20 border-amber-500/60 text-amber-300 hover:bg-amber-600/30'
+                    : isLightTheme
+                    ? 'bg-[#f1f3f4] border-[#dadce0] text-[#5f6368] hover:text-[#1f1f1f]'
+                    : 'bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+              >
+                {safeSearchOff ? <ShieldOff className="w-3 h-3 shrink-0" /> : <ShieldCheck className="w-3 h-3 shrink-0" />}
+                <span>{safeSearchOff ? (effectiveLang === 'en' ? 'Unfiltered' : 'بدون فلترة') : (effectiveLang === 'en' ? 'Filtered' : 'بحث آمن')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenPrivacy?.()}
+                className={`p-2 rounded-full transition ${
+                  isLightTheme ? 'text-[#444746] hover:bg-[#f1f3f4]' : 'text-slate-300 hover:bg-slate-800'
+                }`}
+                title="الإشعارات والأمان"
+              >
+                <Bell className="w-[18px] h-[18px]" />
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAppsMenu((v) => !v);
+                  setShowPlusMenu(false);
+                }}
+                className={`p-2 rounded-full transition ${
+                  isLightTheme ? 'text-[#444746] hover:bg-[#f1f3f4]' : 'text-slate-300 hover:bg-slate-800'
+                }`}
+                title="التطبيقات ومحركات البحث"
+              >
+                <LayoutGrid className="w-[18px] h-[18px]" />
+              </button>
+
+              <button
+                type="button"
+                onClick={openAccountModal}
+                className="w-8 h-8 rounded-full overflow-hidden bg-gradient-to-tr from-[#4285F4] via-[#34A853] to-[#FBBC05] text-white font-bold text-xs flex items-center justify-center shadow-sm hover:opacity-90 transition shrink-0 border border-white/60"
+                title={
+                  authUser?.email
+                    ? `حساب Google: ${authUser.email}`
+                    : 'تسجيل الدخول بحساب Google / Gmail المسجّل بالهاتف'
+                }
+              >
+                {authUser?.photoURL ? (
+                  <img
+                    src={authUser.photoURL}
+                    alt={authUser.displayName || authUser.email || 'Google'}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  (authUser?.displayName || authUser?.email || 'G').trim().charAt(0).toUpperCase()
+                )}
+              </button>
+
+              {/* Quick Apps / Direct Search Engines Popover */}
+              {showAppsMenu && onOpenUrlDirect && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute top-11 left-0 z-40 w-64 rounded-2xl border p-3 shadow-xl space-y-2.5 ${
+                    isLightTheme
+                      ? 'bg-white border-[#dadce0] text-[#202124]'
+                      : 'bg-[#0f172a] border-slate-700 text-slate-100'
+                  }`}
+                >
+                  <p className={`text-[11px] font-bold ${mutedText}`}>
+                    {effectiveLang === 'en' ? 'Search Gateways' : 'بوابات محركات البحث'}
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {directEngines.filter((e) => !e.isOnion).map((eng) => (
                       <button
-                        key={`${item}-${idx}`}
+                        key={eng.id}
                         type="button"
-                        dir="auto"
-                        onClick={() => executeSearch(item, 'all')}
-                        className={`px-3 py-1.5 rounded-full border text-xs transition ${
+                        onClick={() => {
+                          setShowAppsMenu(false);
+                          onOpenUrlDirect(eng.buildUrl(''), eng.label);
+                        }}
+                        className={`px-2.5 py-2 rounded-xl border text-[11.5px] font-semibold flex items-center gap-1.5 transition ${
                           isLightTheme
-                            ? 'bg-[#f1f3f4] border-[#dadce0] text-[#3c4043] hover:bg-slate-200'
-                            : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
+                            ? 'bg-[#f8f9fa] border-[#e8eaed] hover:bg-[#e8f0fe] hover:border-[#d2e3fc] text-[#202124]'
+                            : 'bg-slate-800 border-slate-700 hover:bg-slate-700 text-slate-100'
                         }`}
                       >
-                        {item}
+                        <Globe className="w-3.5 h-3.5 text-[#1a73e8] shrink-0" />
+                        <span className="truncate">{eng.label}</span>
                       </button>
                     ))}
                   </div>
                 </div>
               )}
             </div>
-          )}
+          </div>
+
+          {/* Center Hero Area: Balanced Google Wordmark + Clean Capsule Pill */}
+          <div className="w-full max-w-[584px] mx-auto px-4 pt-10 sm:pt-14 pb-6 flex flex-col items-center">
+            {/* Balanced Google Logo */}
+            <div
+              dir="ltr"
+              className="text-[40px] sm:text-[48px] font-semibold tracking-[-0.03em] leading-none mb-6 select-none"
+              aria-label="Google"
+            >
+              <span className="text-[#4285F4]">G</span>
+              <span className="text-[#EA4335]">o</span>
+              <span className="text-[#FBBC05]">o</span>
+              <span className="text-[#4285F4]">g</span>
+              <span className="text-[#34A853]">l</span>
+              <span className="text-[#EA4335]">e</span>
+            </div>
+
+            {/* Clean Capsule Search Input + Inline Theme-Matched Suggestions */}
+            <div className="w-full relative">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const val = (searchInputRef.current?.value ?? queryInput).trim();
+                  if (!val) return;
+                  if (onClearDraft) onClearDraft();
+                  else {
+                    try {
+                      sessionStorage.removeItem('alaghalab_search_draft_v1');
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  setHomeSuggestions([]);
+                  executeSearch(val, activeTab === 'images' ? 'images' : 'all');
+                }}
+              >
+                <div
+                  className={`h-12 flex items-center gap-2 rounded-full border px-3 transition ${
+                    isLightTheme
+                      ? `bg-white border-[#dfe1e5] ${
+                          isSearchFocused
+                            ? 'shadow-[0_2px_10px_rgba(32,33,36,0.16)] border-[#dadce0]'
+                            : 'shadow-[0_1px_6px_rgba(32,33,36,0.08)]'
+                        }`
+                      : `bg-[#1e293b] border-slate-700 ${
+                          isSearchFocused ? 'ring-2 ring-sky-500/40' : ''
+                        }`
+                  }`}
+                >
+                  {/* Start side (+ quick shortcuts & image upload) */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowPlusMenu((v) => !v);
+                      setShowAppsMenu(false);
+                    }}
+                    className={`p-1.5 rounded-full transition shrink-0 ${
+                      isLightTheme
+                        ? 'text-[#5f6368] hover:bg-[#f1f3f4]'
+                        : 'text-slate-300 hover:bg-slate-700'
+                    }`}
+                    title="إضافة / اختصارات ومحركات"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+
+                  {/* IME-Safe Text Field */}
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={queryInput}
+                    onCompositionStart={() => {
+                      isComposingRef.current = true;
+                    }}
+                    onCompositionEnd={(e) => {
+                      isComposingRef.current = false;
+                      setQueryInput((e.currentTarget as HTMLInputElement).value);
+                    }}
+                    onChange={(e) => setQueryInput(e.target.value)}
+                    onFocus={() => {
+                      setIsSearchFocused(true);
+                      onInputFocusChange?.(true);
+                    }}
+                    onBlur={() => {
+                      setIsSearchFocused(false);
+                      onInputFocusChange?.(false);
+                    }}
+                    placeholder={
+                      effectiveLang === 'en'
+                        ? 'Search Google or type a URL'
+                        : 'ابحث في Google أو اكتب عنواناً...'
+                    }
+                    dir="auto"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    enterKeyHint="search"
+                    aria-label="ابحث في Google أو اكتب عنواناً"
+                    className={`flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] leading-normal ${
+                      isLightTheme
+                        ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
+                        : 'text-slate-100 caret-sky-400 placeholder-slate-400'
+                    }`}
+                  />
+
+                  {/* Clear Button (cleanly separated from RTL start text) */}
+                  {queryInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        isComposingRef.current = false;
+                        setQueryInput('');
+                        setHomeSuggestions([]);
+                        if (onClearDraft) onClearDraft();
+                        else {
+                          try {
+                            sessionStorage.removeItem('alaghalab_search_draft_v1');
+                          } catch {
+                            // ignore
+                          }
+                        }
+                        searchInputRef.current?.focus();
+                      }}
+                      className={`p-1.5 rounded-full transition shrink-0 ${
+                        isLightTheme
+                          ? 'text-[#5f6368] hover:bg-[#f1f3f4]'
+                          : 'text-slate-400 hover:bg-slate-700'
+                      }`}
+                      title={t.clearBtn}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  {/* End side icons matching reference: AI Search, Mic, Lens */}
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="submit"
+                      className={`p-1.5 rounded-full transition ${
+                        isLightTheme
+                          ? 'text-[#444746] hover:bg-[#f1f3f4]'
+                          : 'text-slate-300 hover:bg-slate-700'
+                      }`}
+                      title="بحث ذكي"
+                    >
+                      <Sparkles className="w-[18px] h-[18px]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleVoiceSearch}
+                      className={`p-1.5 rounded-full transition ${
+                        isListening
+                          ? 'bg-rose-600 text-white animate-pulse'
+                          : isLightTheme
+                          ? 'text-[#444746] hover:bg-[#f1f3f4]'
+                          : 'text-slate-300 hover:bg-slate-700'
+                      }`}
+                      title={t.voiceBtn}
+                    >
+                      {isListening ? <MicOff className="w-[18px] h-[18px]" /> : <Mic className="w-[18px] h-[18px]" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => imageInputRef.current?.click()}
+                      disabled={isAnalyzingImage}
+                      className={`p-1.5 rounded-full transition disabled:opacity-50 ${
+                        isLightTheme
+                          ? 'text-[#444746] hover:bg-[#f1f3f4]'
+                          : 'text-slate-300 hover:bg-slate-700'
+                      }`}
+                      title="Google Lens — البحث بالصورة"
+                    >
+                      {isAnalyzingImage ? (
+                        <Loader2 className="w-[18px] h-[18px] animate-spin text-[#1a73e8]" />
+                      ) : (
+                        <Camera className="w-[18px] h-[18px]" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageSearchFile}
+                  className="hidden"
+                />
+              </form>
+
+              {/* Inline Suggestions Dropdown — strictly matches active theme (opaque) */}
+              {queryInput.trim() && (isProbablyUrl(queryInput.trim()) || homeSuggestions.length > 0 || isLoadingHomeSuggestions) && (
+                <div
+                  className={`absolute left-0 right-0 top-14 z-30 rounded-2xl border overflow-hidden divide-y shadow-lg ${
+                    isLightTheme
+                      ? 'bg-white border-[#dfe1e5] divide-[#f1f3f4]'
+                      : 'bg-[#0f172a] border-slate-700 divide-slate-800'
+                  }`}
+                >
+                  {isProbablyUrl(queryInput.trim()) && onOpenUrlDirect && (
+                    <button
+                      type="button"
+                      onClick={() => executeSearch(queryInput.trim())}
+                      className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-right transition ${
+                        isLightTheme ? 'bg-[#e8f0fe]/70 hover:bg-[#e8f0fe]' : 'bg-sky-950/50 hover:bg-sky-900/60'
+                      }`}
+                    >
+                      <Globe className="w-4 h-4 text-[#1a73e8] shrink-0" />
+                      <span dir="auto" className="flex-1 text-sm font-semibold text-[#1a73e8] truncate">
+                        {effectiveLang === 'en' ? `Open website: ${queryInput.trim()}` : `فتح الموقع مباشرة: ${queryInput.trim()}`}
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-[#1a73e8] shrink-0" />
+                    </button>
+                  )}
+                  {isLoadingHomeSuggestions && homeSuggestions.length === 0 ? (
+                    <div className={`px-4 py-3 text-xs flex items-center gap-2 ${mutedText}`}>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1a73e8]" />
+                      <span>جاري تحميل الاقتراحات...</span>
+                    </div>
+                  ) : (
+                    homeSuggestions.map((sug, idx) => (
+                      <div
+                        key={`${sug}-${idx}`}
+                        className={`flex items-center gap-2 px-3 py-2.5 transition ${
+                          isLightTheme ? 'hover:bg-[#f1f3f4]' : 'hover:bg-slate-800'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => executeSearch(sug, activeTab === 'images' ? 'images' : 'all')}
+                          className="flex-1 min-w-0 flex items-center gap-3 text-right"
+                        >
+                          <Search className={`w-4 h-4 shrink-0 ${mutedText}`} />
+                          <span
+                            dir="auto"
+                            className={`text-sm truncate ${
+                              isLightTheme ? 'text-[#202124]' : 'text-slate-100'
+                            }`}
+                          >
+                            {sug}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            isComposingRef.current = false;
+                            setQueryInput(sug);
+                            requestAnimationFrame(() => {
+                              const el = searchInputRef.current;
+                              if (el) {
+                                el.focus();
+                                try {
+                                  el.setSelectionRange(sug.length, sug.length);
+                                } catch {
+                                  // ignore
+                                }
+                              }
+                            });
+                          }}
+                          className={`p-1.5 rounded-lg transition shrink-0 ${
+                            isLightTheme
+                              ? 'text-[#5f6368] hover:text-[#1a73e8] hover:bg-[#e8f0fe]'
+                              : 'text-slate-400 hover:text-sky-300 hover:bg-slate-700'
+                          }`}
+                          title="إدراج في الصندوق"
+                        >
+                          <ArrowUpLeft className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* Quick (+) Shortcuts & Direct Engine Popover (keeps home 100% pure white until tapped) */}
+              {showPlusMenu && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute left-0 right-0 top-14 z-40 rounded-2xl border p-3.5 shadow-xl space-y-3 ${
+                    isLightTheme
+                      ? 'bg-white border-[#dadce0] text-[#202124]'
+                      : 'bg-[#0f172a] border-slate-700 text-slate-100'
+                  }`}
+                >
+                  {onOpenUrlDirect && (
+                    <div className="space-y-1.5">
+                      <p className={`text-[11px] font-bold ${mutedText}`}>
+                        {effectiveLang === 'en' ? 'Direct Search Engines' : 'محركات البحث المباشرة'}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {directEngines.filter((e) => !e.isOnion).map((eng) => (
+                          <button
+                            key={eng.id}
+                            type="button"
+                            onClick={() => {
+                              setShowPlusMenu(false);
+                              onOpenUrlDirect(eng.buildUrl(queryInput.trim()), eng.label);
+                            }}
+                            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold transition ${
+                              isLightTheme
+                                ? 'bg-[#f8f9fa] border-[#dadce0] text-[#202124] hover:bg-[#e8f0fe] hover:text-[#1a73e8]'
+                                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-sky-600 hover:text-white'
+                            }`}
+                          >
+                            {eng.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {searchHistory.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <p className={`text-[11px] font-bold ${mutedText}`}>{t.historyTitle}</p>
+                        <button
+                          type="button"
+                          onClick={onClearHistory}
+                          className="text-[10.5px] text-rose-500 hover:underline"
+                        >
+                          {t.clearHistory}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {searchHistory.slice(0, 6).map((item, idx) => (
+                          <button
+                            key={`${item}-${idx}`}
+                            type="button"
+                            dir="auto"
+                            onClick={() => {
+                              setShowPlusMenu(false);
+                              executeSearch(item, 'all');
+                            }}
+                            className={`px-2.5 py-1 rounded-full border text-[11px] transition ${
+                              isLightTheme
+                                ? 'bg-[#f1f3f4] border-[#e8eaed] text-[#3c4043] hover:bg-[#e8f0fe]'
+                                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                            }`}
+                          >
+                            {item}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Subtle Voice / Vision notice */}
+            {notice && (
+              <div className="mt-3 px-3 py-1.5 rounded-full bg-[#e8f0fe] text-[#1a73e8] text-xs flex items-center gap-2">
+                {(isListening || isAnalyzingImage) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{notice}</span>
+              </div>
+            )}
+
+            {/* Subtle Google Languages Line */}
+            <div className={`mt-5 text-[11.5px] text-center ${mutedText}`}>
+              محرك بحث Google متوفر باللغة:{' '}
+              <button
+                type="button"
+                onClick={() => handleChangeLangMode('ar')}
+                className="text-[#1a73e8] hover:underline mx-1"
+              >
+                العربية
+              </button>
+              •
+              <button
+                type="button"
+                onClick={() => handleChangeLangMode('en')}
+                className="text-[#1a73e8] hover:underline mx-1"
+              >
+                English
+              </button>
+              •
+              <span className="text-[#1a73e8] mx-1">Français</span>
+              •
+              <span className="text-[#1a73e8] mx-1">Deutsch</span>
+            </div>
+          </div>
+
+          {/* Generous pure white breathing space matching the reference screenshot */}
+          <div className="flex-1 min-h-[24vh]" />
+
+          {/* Clean Light Footer Strip (interactive theme toggle, settings, privacy, terms) */}
+          <div
+            className={`w-full py-2.5 px-4 border-t text-[11.5px] flex items-center justify-center gap-3 flex-wrap shrink-0 ${
+              isLightTheme
+                ? 'bg-[#f2f2f2] border-[#e4e4e4] text-[#5f6368]'
+                : 'bg-[#0f172a] border-slate-800 text-slate-400'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={handleToggleSearchTheme}
+              className="hover:underline transition"
+            >
+              المظهر الداكن: {isLightTheme ? 'غير مفعّل' : 'مفعّل'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSettings?.()}
+              className="hover:underline transition"
+            >
+              الإعدادات
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenPrivacy?.()}
+              className="hover:underline transition"
+            >
+              الخصوصية
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSettings?.()}
+              className="hover:underline transition"
+            >
+              البنود
+            </button>
+          </div>
+        </div>
+      ) : (
+      /* Scrollable Main Results Body (with scroll-aware top toolbar collapse) */
+      <div
+        className="flex-1 overflow-y-auto"
+        onScroll={(e) => {
+          const st = e.currentTarget.scrollTop;
+          const delta = st - lastScrollTopRef.current;
+          if (st <= 16) {
+            onScrollDirectionChange?.('up');
+          } else if (delta > 12) {
+            onScrollDirectionChange?.('down');
+          } else if (delta < -12) {
+            onScrollDirectionChange?.('up');
+          }
+          lastScrollTopRef.current = st;
+        }}
+      >
+        <div className="max-w-4xl mx-auto pb-12">
 
           {/* Loading Skeleton */}
           {loading && committedQuery && (
@@ -1988,14 +2794,16 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               {onOpenUrlDirect && (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const hasAr = /[\u0600-\u06FF]/.test(committedQuery);
+                    const bingMkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+                    const bingCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+                    const bingSetLang = effectiveLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
                     onOpenUrlDirect(
-                      `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${
-                        effectiveLang === 'en' ? 'en-US' : 'ar-SA'
-                      }${safeSearchOff ? '&adlt=off' : ''}`,
+                      `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`,
                       `Bing: ${committedQuery}`
-                    )
-                  }
+                    );
+                  }}
                   className="px-2.5 py-1 rounded-full bg-[#1a73e8] text-white text-[11px] font-semibold shrink-0 whitespace-nowrap"
                 >
                   {effectiveLang === 'en' ? 'Open Bing' : 'فتح عبر Bing'}
@@ -2073,23 +2881,28 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                                 onClick={() => setActiveVideo(vid)}
                                 className={`w-44 rounded-xl overflow-hidden shrink-0 border ${alignCls} ${bgCard} hover:border-sky-500/70 transition`}
                               >
-                                <div className="relative aspect-video bg-[#090d16]">
-                                  {vid.thumbnail && (
+                                <div className="relative aspect-video bg-slate-900 overflow-hidden">
+                                  {vid.thumbnail ? (
                                     <ProxyResilientImg
                                       primaryUrl={vid.thumbnail}
                                       alt={vid.title}
                                       unlocked={true}
                                       preferProxy={true}
-                                      className="w-full h-full object-cover object-top opacity-100"
+                                      isVideo={true}
+                                      className="w-full h-full object-cover object-top"
                                     />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center bg-slate-800/60 text-slate-400">
+                                      <Video className="w-6 h-6 opacity-70" />
+                                    </div>
                                   )}
-                                  <span className="absolute inset-0 flex items-center justify-center bg-black/20">
-                                    <span className="w-8 h-8 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center">
-                                      <Play className="w-3.5 h-3.5 fill-white ms-0.5" />
+                                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 hover:bg-black/15 transition">
+                                    <span className="w-9 h-9 rounded-full bg-black/80 border border-white/30 text-white flex items-center justify-center shadow-lg">
+                                      <Play className="w-4 h-4 fill-white ms-0.5" />
                                     </span>
                                   </span>
                                   {vid.duration && (
-                                    <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono">
+                                    <span className="absolute bottom-1.5 end-1.5 px-1.5 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono tabular-nums tracking-tight">
                                       {vid.duration}
                                     </span>
                                   )}
@@ -2181,20 +2994,21 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                                   alt={vid.title}
                                   unlocked={true}
                                   preferProxy={true}
-                                  className="w-full h-full object-cover object-top opacity-100 group-hover:scale-105 transition"
+                                  isVideo={true}
+                                  className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-200"
                                 />
                               ) : (
                                 <div className="w-full h-full flex items-center justify-center text-slate-400">
-                                  <Play className="w-7 h-7" />
+                                  <Video className="w-7 h-7 opacity-75" />
                                 </div>
                               )}
-                              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                <div className="w-10 h-10 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center shadow-lg">
-                                  <Play className="w-4 h-4 fill-white ml-0.5" />
+                              <div className="absolute inset-0 flex items-center justify-center bg-black/20 group-hover:bg-black/10 transition pointer-events-none">
+                                <div className="w-10 h-10 rounded-full bg-black/80 border border-white/30 text-white flex items-center justify-center shadow-lg">
+                                  <Play className="w-4 h-4 fill-white ms-0.5" />
                                 </div>
                               </div>
                               {vid.duration && (
-                                <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono">
+                                <span className="absolute bottom-1.5 end-1.5 px-1.5 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono tabular-nums tracking-tight">
                                   {vid.duration}
                                 </span>
                               )}
@@ -2599,20 +3413,43 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     <div className={`p-8 text-center text-sm space-y-3 ${mutedText}`}>
                       <p>{t.noResults}</p>
                       {onOpenUrlDirect && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenUrlDirect(
-                              `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${
-                                effectiveLang === 'en' ? 'en-US' : 'ar-SA'
-                              }${safeSearchOff ? '&adlt=off' : ''}`,
-                              `Bing: ${committedQuery}`
-                            )
-                          }
-                          className="px-4 py-2 rounded-full bg-[#1a73e8] text-white text-xs font-semibold"
-                        >
-                          {t.openFullGateway}
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {/^[a-z0-9-]+$/i.test(committedQuery.trim()) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenUrlDirect(
+                                  `https://${committedQuery.trim().toLowerCase()}.com`,
+                                  `${committedQuery.trim()}.com`
+                                )
+                              }
+                              className="px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                            >
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>
+                                {effectiveLang === 'en'
+                                  ? `Open ${committedQuery.trim().toLowerCase()}.com directly`
+                                  : `فتح موقع ${committedQuery.trim().toLowerCase()}.com مباشرة`}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const hasAr = /[\u0600-\u06FF]/.test(committedQuery);
+                              const bingMkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+                              const bingCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+                              const bingSetLang = effectiveLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+                              onOpenUrlDirect(
+                                `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`,
+                                `Bing: ${committedQuery}`
+                              );
+                            }}
+                            className="px-4 py-2 rounded-full bg-[#1a73e8] text-white text-xs font-semibold"
+                          >
+                            {t.openFullGateway}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -2764,6 +3601,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Inline YouTube & Direct HTML5 Video Player Modal */}
       {activeVideo && (() => {
@@ -2835,7 +3673,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     <iframe
                       key={activeVideo.url}
                       src={apiUrl(
-                        `/api/browse?url=${encodeURIComponent(activeVideo.url)}&lang=${langMode}&view=mobile&unlock=1&safesearch=off&dark=1`
+                        `/api/browse?url=${encodeURIComponent(activeVideo.url)}&lang=${langMode}&view=mobile&unlock=1&safesearch=${
+                          safeSearchOff ? 'off' : 'on'
+                        }&dark=1`
                       )}
                       title={activeVideo.title}
                       sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-presentation"
@@ -3109,6 +3949,117 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Real Live Website Preview Sheet */}
+      {previewSite && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex flex-col justify-end sm:justify-center sm:p-4"
+          onClick={() => setPreviewSite(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            dir={serpDir}
+            className={`w-full h-[88vh] sm:h-[85vh] sm:max-w-4xl sm:mx-auto rounded-t-2xl sm:rounded-2xl overflow-hidden flex flex-col border shadow-2xl ${
+              isLightTheme
+                ? 'bg-white border-slate-200 text-[#111111]'
+                : 'bg-[#0b101d] border-slate-700 text-slate-100'
+            }`}
+          >
+            {/* Preview Top Chrome */}
+            <div
+              className={`shrink-0 px-3 py-2 border-b flex items-center gap-2 ${
+                isLightTheme ? 'bg-[#f8f9fa] border-slate-200' : 'bg-[#0f172a] border-slate-800'
+              }`}
+            >
+              <FaviconImg domain={previewSite.domain || ''} isLight={isLightTheme} />
+              <div className="flex-1 min-w-0">
+                <p dir="auto" className="text-xs font-bold truncate">
+                  {previewSite.title}
+                </p>
+                <p dir="ltr" className={`text-[10.5px] font-mono truncate ${mutedText}`}>
+                  {previewSite.url}
+                </p>
+              </div>
+              {previewLoading && (
+                <Loader2 className="w-4 h-4 animate-spin text-sky-500 shrink-0" />
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewLoading(true);
+                  setPreviewSite((prev) => (prev ? { ...prev, reloadKey: Date.now() } : null));
+                }}
+                title={effectiveLang === 'en' ? 'Reload' : 'تحديث'}
+                className={`p-1.5 rounded-lg border shrink-0 transition ${
+                  isLightTheme
+                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = previewSite;
+                  setPreviewSite(null);
+                  handleOpenLiveUrl(target.url, target.title);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#1a73e8] hover:bg-blue-600 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {effectiveLang === 'en' ? 'Full Screen' : 'فتح كامل'}
+                </span>
+              </button>
+              <a
+                href={previewSite.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={effectiveLang === 'en' ? 'External' : 'فتح خارجي'}
+                className={`p-1.5 rounded-lg border shrink-0 transition ${
+                  isLightTheme
+                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setPreviewSite(null)}
+                title={effectiveLang === 'en' ? 'Close' : 'إغلاق'}
+                className={`p-1.5 rounded-lg border shrink-0 transition ${
+                  isLightTheme
+                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-rose-50 hover:text-rose-600'
+                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-rose-950/60 hover:text-rose-300'
+                }`}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Live Proxied Website Frame */}
+            <div className="relative flex-1 min-h-0 bg-white">
+              <iframe
+                key={`${previewSite.url}-${previewSite.reloadKey}`}
+                src={apiUrl(
+                  `/api/browse?url=${encodeURIComponent(previewSite.url)}&lang=${effectiveLang}&view=mobile&unlock=1&safesearch=${
+                    safeSearchOff ? 'off' : 'on'
+                  }&dark=${isLightTheme ? '0' : '1'}`
+                )}
+                title={previewSite.title}
+                onLoad={() => setPreviewLoading(false)}
+                onError={() => setPreviewLoading(false)}
+                sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-presentation"
+                allow="autoplay; fullscreen; picture-in-picture"
+                referrerPolicy="no-referrer"
+                className="w-full h-full border-0"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

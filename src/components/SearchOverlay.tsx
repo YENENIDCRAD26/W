@@ -28,8 +28,11 @@ interface SearchOverlayProps {
   activeTabUrl: string;
   searchHistory: string[];
   onSubmitSearch: (urlOrQuery: string) => void;
+  onDraftChange?: (draft: string) => void;
+  onClearDraft?: () => void;
   onRemoveHistoryItem: (query: string) => void;
   onClearHistory: () => void;
+  theme?: 'dark' | 'light';
 }
 
 interface QuickShortcut {
@@ -156,6 +159,8 @@ const QUICK_SHORTCUTS: QuickShortcut[] = [
   },
 ];
 
+const SEARCH_DRAFT_KEY = 'alaghalab_search_draft_v1';
+
 export const SearchOverlay: React.FC<SearchOverlayProps> = ({
   isOpen,
   onClose,
@@ -164,10 +169,15 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
   activeTabUrl,
   searchHistory,
   onSubmitSearch,
+  onDraftChange,
+  onClearDraft,
   onRemoveHistoryItem,
   onClearHistory,
+  theme = 'light',
 }) => {
+  const isLight = theme === 'light';
   const [query, setQuery] = useState(initialValue);
+  const [debouncedQuery, setDebouncedQuery] = useState(initialValue);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -179,15 +189,33 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<any>(null);
+  const isComposingRef = useRef<boolean>(false);
 
-  // Sync & focus when opened
+  // Sync & focus when opened (never reset during typing)
   useEffect(() => {
     if (isOpen) {
-      setQuery('');
+      let restoredDraft = '';
+      try {
+        restoredDraft = sessionStorage.getItem(SEARCH_DRAFT_KEY) || '';
+      } catch {
+        // ignore
+      }
+      const startVal = initialValue || restoredDraft;
+      setQuery(startVal);
+      setDebouncedQuery(startVal);
       setSuggestions([]);
       setStatusNotice(null);
       setTimeout(() => {
-        inputRef.current?.focus();
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
       }, 60);
     } else if (recognitionRef.current) {
       try {
@@ -197,7 +225,7 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
       }
       setIsListening(false);
     }
-  }, [isOpen]);
+  }, [isOpen, initialValue]);
 
   // Escape key closes overlay
   useEffect(() => {
@@ -209,10 +237,31 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
-  // Debounced live Google Autocomplete fetch
+  // 300ms Debounced Draft Persistence + Autocomplete trigger (paused during IME composition)
   useEffect(() => {
     if (!isOpen) return;
-    const trimmed = query.trim();
+    const timer = setTimeout(() => {
+      if (isComposingRef.current) return;
+      setDebouncedQuery(query);
+      if (onDraftChange) {
+        onDraftChange(query);
+      } else {
+        try {
+          if (query) sessionStorage.setItem(SEARCH_DRAFT_KEY, query);
+          else sessionStorage.removeItem(SEARCH_DRAFT_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [query, isOpen, onDraftChange]);
+
+  // Live Google Autocomplete fetch keyed off debouncedQuery (zero interference with IME)
+  useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = debouncedQuery.trim();
     if (!trimmed) {
       setSuggestions([]);
       setIsLoadingSuggestions(false);
@@ -220,47 +269,74 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(async () => {
+    let active = true;
+    (async () => {
       setIsLoadingSuggestions(true);
       try {
         const res = await fetch(`/api/search/suggest?q=${encodeURIComponent(trimmed)}`, {
           signal: controller.signal,
         });
-        if (res.ok) {
+        if (active && res.ok) {
           const data = await res.json();
           setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
         }
       } catch {
         // ignore aborted or failed fetches
       } finally {
-        setIsLoadingSuggestions(false);
+        if (active) setIsLoadingSuggestions(false);
       }
-    }, 180);
+    })();
 
     return () => {
-      clearTimeout(timer);
+      active = false;
       controller.abort();
     };
-  }, [query, isOpen]);
+  }, [debouncedQuery, isOpen]);
 
   if (!isOpen) return null;
 
+  const clearDraft = () => {
+    if (onClearDraft) {
+      onClearDraft();
+      return;
+    }
+    try {
+      sessionStorage.removeItem(SEARCH_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = query.trim();
+    const trimmed = (inputRef.current?.value ?? query).trim();
     if (!trimmed) return;
+    clearDraft();
     onSubmitSearch(trimmed);
     onClose();
   };
 
   const handleSelectItem = (value: string) => {
+    clearDraft();
     onSubmitSearch(value);
     onClose();
   };
 
   const handleFillItem = (value: string) => {
+    isComposingRef.current = false;
     setQuery(value);
-    inputRef.current?.focus();
+    setDebouncedQuery(value);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        try {
+          el.setSelectionRange(value.length, value.length);
+        } catch {
+          // ignore
+        }
+      }
+    });
   };
 
   const handleCopyUrl = async () => {
@@ -404,13 +480,19 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#090d16] flex flex-col text-right animate-in fade-in duration-150"
+      className={`fixed inset-0 z-50 flex flex-col text-right ${
+        isLight ? 'bg-white text-[#202124]' : 'bg-[#090d16] text-slate-100'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="نافذة بحث الويب المباشر"
     >
       {/* Top Omnibox Search Header */}
-      <div className="bg-[#0f172a] border-b border-slate-800/90 px-2.5 sm:px-4 py-2.5 shrink-0">
+      <div
+        className={`border-b px-2.5 sm:px-4 py-2.5 shrink-0 ${
+          isLight ? 'bg-white border-[#e8eaed]' : 'bg-[#0f172a] border-slate-800/90'
+        }`}
+      >
         <form
           onSubmit={handleSubmit}
           className="max-w-3xl mx-auto flex items-center gap-2"
@@ -419,28 +501,56 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-full text-slate-300 hover:text-white hover:bg-slate-800 transition shrink-0"
-            title="إغلاق البحث"
+            className={`h-10 w-10 inline-flex items-center justify-center rounded-full border transition shrink-0 active:scale-95 ${
+              isLight
+                ? 'bg-[#f8f9fa] border-[#dadce0] text-[#111111] hover:bg-[#e8eaed]'
+                : 'bg-slate-800/90 border-slate-700 text-slate-100 hover:bg-slate-700'
+            }`}
+            title="تراجع وإغلاق البحث"
+            aria-label="تراجع وإغلاق البحث"
           >
             <ArrowRight className="w-5 h-5" />
           </button>
 
           {/* Realistic Pill Search Input */}
-          <div className="flex-1 min-w-0 flex items-center gap-2 bg-[#1e293b] border border-sky-500/50 focus-within:ring-2 focus-within:ring-sky-500/40 rounded-full px-3.5 py-2 shadow-lg">
+          <div
+            className={`flex-1 min-w-0 flex items-center gap-2 rounded-full px-3.5 py-2 border transition ${
+              isLight
+                ? 'bg-white border-[#dfe1e5] shadow-[0_1px_6px_rgba(32,33,36,0.12)] focus-within:border-[#1a73e8]/60 focus-within:ring-2 focus-within:ring-[#1a73e8]/15'
+                : 'bg-[#1e293b] border-sky-500/50 focus-within:ring-2 focus-within:ring-sky-500/40 shadow-lg'
+            }`}
+          >
             {/* Search / Google badge */}
-            <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-sky-500 via-emerald-400 to-amber-400 flex items-center justify-center shrink-0">
-              <span className="text-[12px] font-black text-slate-950 leading-none">G</span>
+            <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#4285F4] via-[#34A853] to-[#FBBC05] flex items-center justify-center shrink-0">
+              <span className="text-[12px] font-black text-white leading-none">G</span>
             </div>
 
             <input
               ref={inputRef}
               type="text"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="ابحث في Google أو اكتب عنوان URL"
-              className="flex-1 min-w-0 bg-transparent text-sm sm:text-base text-slate-100 placeholder-slate-400 outline-none text-right"
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false;
+                const val = (e.currentTarget as HTMLInputElement).value;
+                setQuery(val);
+              }}
+              onChange={(e) => {
+                setQuery(e.target.value);
+              }}
+              placeholder="ابحث في Google أو اكتب عنواناً..."
+              className={`flex-1 min-w-0 bg-transparent text-sm sm:text-base opacity-100 outline-none text-right ${
+                isLight
+                  ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
+                  : 'text-slate-100 caret-sky-400 placeholder-slate-400'
+              }`}
               dir="auto"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               enterKeyHint="search"
             />
 
@@ -448,10 +558,17 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  isComposingRef.current = false;
                   setQuery('');
+                  setDebouncedQuery('');
+                  clearDraft();
                   inputRef.current?.focus();
                 }}
-                className="p-1 text-slate-400 hover:text-white rounded-full transition shrink-0"
+                className={`p-1 rounded-full transition shrink-0 ${
+                  isLight
+                    ? 'text-[#5f6368] hover:text-[#202124] hover:bg-[#f1f3f4]'
+                    : 'text-slate-400 hover:text-white'
+                }`}
                 title="مسح"
               >
                 <X className="w-4 h-4" />
@@ -465,6 +582,8 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               className={`p-1.5 rounded-full transition shrink-0 ${
                 isListening
                   ? 'bg-rose-600 text-white animate-pulse'
+                  : isLight
+                  ? 'text-[#4285F4] hover:bg-[#e8f0fe]'
                   : 'text-slate-300 hover:text-sky-300 hover:bg-slate-700/60'
               }`}
               title="بحث صوتي مباشر"
@@ -477,11 +596,15 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               type="button"
               onClick={() => imageInputRef.current?.click()}
               disabled={isAnalyzingImage}
-              className="p-1.5 rounded-full text-slate-300 hover:text-sky-300 hover:bg-slate-700/60 transition shrink-0 disabled:opacity-50"
+              className={`p-1.5 rounded-full transition shrink-0 disabled:opacity-50 ${
+                isLight
+                  ? 'text-[#4285F4] hover:bg-[#e8f0fe]'
+                  : 'text-slate-300 hover:text-sky-300 hover:bg-slate-700/60'
+              }`}
               title="البحث بالصورة (تحليل ذكي)"
             >
               {isAnalyzingImage ? (
-                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                <Loader2 className="w-4 h-4 animate-spin text-[#1a73e8]" />
               ) : (
                 <Camera className="w-4 h-4" />
               )}
@@ -615,8 +738,8 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between px-1">
-                    <p className="text-[11px] font-semibold text-purple-300">محركات شبكة Tor (.onion)</p>
-                    <span className="text-[10px] text-slate-400">تُفتح عبر بوابة Ahmia أو متصفح Tor</span>
+                    <p className={`text-[11px] font-semibold ${isLight ? 'text-purple-700' : 'text-purple-300'}`}>محركات شبكة Tor (.onion)</p>
+                    <span className={`text-[10px] ${isLight ? 'text-[#5f6368]' : 'text-slate-400'}`}>تُفتح عبر بوابة Ahmia أو متصفح Tor</span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {QUICK_SHORTCUTS.filter((s) => s.isOnion).map((site) => {
@@ -626,13 +749,17 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
                           key={site.id}
                           type="button"
                           onClick={() => handleSelectItem(site.url)}
-                          className="px-3 py-2 rounded-xl bg-[#141226] border border-purple-800/50 hover:border-purple-500/70 hover:bg-purple-950/60 flex items-center justify-between gap-2 transition"
+                          className={`px-3 py-2 rounded-xl border flex items-center justify-between gap-2 transition ${
+                            isLight
+                              ? 'bg-purple-50 border-purple-200 hover:bg-purple-100 text-purple-900'
+                              : 'bg-[#141226] border-purple-800/50 hover:border-purple-500/70 hover:bg-purple-950/60 text-purple-100'
+                          }`}
                         >
                           <span className="flex items-center gap-2 min-w-0">
-                            <Icon className="w-3.5 h-3.5 text-purple-300 shrink-0" />
-                            <span className="text-xs font-medium text-purple-100 truncate">{site.label}</span>
+                            <Icon className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-purple-700' : 'text-purple-300'}`} />
+                            <span className="text-xs font-medium truncate">{site.label}</span>
                           </span>
-                          <span className="text-[10px] text-purple-300 shrink-0">Tor</span>
+                          <span className={`text-[10px] shrink-0 ${isLight ? 'text-purple-700' : 'text-purple-300'}`}>Tor</span>
                         </button>
                       );
                     })}
@@ -647,54 +774,85 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
             <button
               type="button"
               onClick={() => handleSelectItem(trimmedQuery)}
-              className="w-full p-3 rounded-2xl bg-sky-950/50 border border-sky-700/50 hover:bg-sky-900/50 flex items-center justify-between gap-3 transition"
+              className={`w-full p-3 rounded-2xl border flex items-center justify-between gap-3 transition ${
+                isLight
+                  ? 'bg-[#e8f0fe] border-[#d2e3fc] hover:bg-[#d2e3fc]/70 text-[#202124]'
+                  : 'bg-sky-950/50 border-sky-700/50 hover:bg-sky-900/50 text-white'
+              }`}
             >
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-full bg-sky-600 text-white flex items-center justify-center shrink-0">
+                <div className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                  isLight ? 'bg-[#1a73e8] text-white' : 'bg-sky-600 text-white'
+                }`}>
                   <Search className="w-4 h-4" />
                 </div>
                 <div className="min-w-0 text-right">
-                  <p className="text-sm font-semibold text-white truncate">{trimmedQuery}</p>
-                  <p className="text-[11px] text-sky-300">بحث مباشر في الويب</p>
+                  <p className={`text-sm font-semibold truncate ${isLight ? 'text-[#202124]' : 'text-white'}`} dir="auto">{trimmedQuery}</p>
+                  <p className={`text-[11px] ${isLight ? 'text-[#1a73e8]' : 'text-sky-300'}`}>بحث مباشر في الويب</p>
                 </div>
               </div>
-              <span className="text-xs font-semibold text-sky-200 px-2.5 py-1 rounded-lg bg-sky-600/40 shrink-0">
+              <span className={`text-xs font-semibold px-2.5 py-1 rounded-lg shrink-0 ${
+                isLight ? 'bg-[#1a73e8] text-white' : 'bg-sky-600/40 text-sky-200'
+              }`}>
                 بحث الآن
               </span>
             </button>
           )}
 
-          {/* Live Google Autocomplete Suggestions */}
+          {/* Live Google Autocomplete Suggestions — unified opaque theme surface */}
           {trimmedQuery && (
-            <div className="rounded-2xl bg-[#0f172a] border border-slate-800 overflow-hidden divide-y divide-slate-800/70">
-              <div className="px-4 py-2 flex items-center justify-between text-[11px] text-slate-400 bg-slate-900/60">
+            <div
+              className={`rounded-2xl border overflow-hidden divide-y ${
+                isLight
+                  ? 'bg-white border-[#dfe1e5] divide-[#f1f3f4] shadow-[0_2px_10px_rgba(32,33,36,0.08)]'
+                  : 'bg-[#0f172a] border-slate-800 divide-slate-800/70'
+              }`}
+            >
+              <div
+                className={`px-4 py-2 flex items-center justify-between text-[11px] ${
+                  isLight ? 'bg-[#f8f9fa] text-[#5f6368]' : 'bg-slate-900/60 text-slate-400'
+                }`}
+              >
                 <span>اقتراحات Google الفورية</span>
-                {isLoadingSuggestions && <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />}
+                {isLoadingSuggestions && (
+                  <Loader2 className={`w-3.5 h-3.5 animate-spin ${isLight ? 'text-[#1a73e8]' : 'text-sky-400'}`} />
+                )}
               </div>
 
               {suggestions.length === 0 && !isLoadingSuggestions ? (
-                <div className="px-4 py-3 text-xs text-slate-500">
+                <div className={`px-4 py-3 text-xs ${isLight ? 'text-[#5f6368]' : 'text-slate-500'}`}>
                   اضغط «بحث» للحصول على النتائج المباشرة من الويب.
                 </div>
               ) : (
                 suggestions.map((suggestion, idx) => (
                   <div
                     key={`${suggestion}-${idx}`}
-                    className="flex items-center gap-2 px-3 py-2.5 hover:bg-slate-800/60 transition"
+                    className={`flex items-center gap-2 px-3 py-2.5 transition ${
+                      isLight ? 'hover:bg-[#f1f3f4]' : 'hover:bg-slate-800/60'
+                    }`}
                   >
                     <button
                       type="button"
                       onClick={() => handleSelectItem(suggestion)}
                       className="flex-1 min-w-0 flex items-center gap-3 text-right"
                     >
-                      <Search className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span className="text-sm text-slate-100 truncate">{suggestion}</span>
+                      <Search className={`w-4 h-4 shrink-0 ${isLight ? 'text-[#5f6368]' : 'text-slate-400'}`} />
+                      <span
+                        dir="auto"
+                        className={`text-sm truncate ${isLight ? 'text-[#202124]' : 'text-slate-100'}`}
+                      >
+                        {suggestion}
+                      </span>
                     </button>
                     <button
                       type="button"
                       onClick={() => handleFillItem(suggestion)}
-                      className="p-1.5 text-slate-400 hover:text-sky-300 hover:bg-slate-700/60 rounded-lg transition shrink-0"
-                      title="إدراج في شريط البحث"
+                      className={`p-1.5 rounded-lg transition shrink-0 ${
+                        isLight
+                          ? 'text-[#5f6368] hover:text-[#1a73e8] hover:bg-[#e8f0fe]'
+                          : 'text-slate-400 hover:text-sky-300 hover:bg-slate-700/60'
+                      }`}
+                      title="إدراج في شريط البحث (المؤشر في نهاية النص)"
                     >
                       <ArrowUpLeft className="w-4 h-4" />
                     </button>
@@ -706,14 +864,26 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
 
           {/* Search History List (exact Brave/Chrome style with clock + diagonal arrow) */}
           {matchingHistory.length > 0 && (
-            <div className="rounded-2xl bg-[#0f172a] border border-slate-800 overflow-hidden divide-y divide-slate-800/70">
-              <div className="px-4 py-2 flex items-center justify-between text-[11px] text-slate-400 bg-slate-900/60">
+            <div
+              className={`rounded-2xl border overflow-hidden divide-y ${
+                isLight
+                  ? 'bg-white border-[#dfe1e5] divide-[#f1f3f4]'
+                  : 'bg-[#0f172a] border-slate-800 divide-slate-800/70'
+              }`}
+            >
+              <div
+                className={`px-4 py-2 flex items-center justify-between text-[11px] ${
+                  isLight ? 'bg-[#f8f9fa] text-[#5f6368]' : 'bg-slate-900/60 text-slate-400'
+                }`}
+              >
                 <span>عمليات البحث الأخيرة</span>
                 {!trimmedQuery && (
                   <button
                     type="button"
                     onClick={onClearHistory}
-                    className="text-slate-400 hover:text-rose-400 flex items-center gap-1 transition"
+                    className={`flex items-center gap-1 transition ${
+                      isLight ? 'text-[#5f6368] hover:text-rose-600' : 'text-slate-400 hover:text-rose-400'
+                    }`}
                   >
                     <Trash2 className="w-3 h-3" />
                     <span>مسح السجل</span>
@@ -724,28 +894,38 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               {matchingHistory.map((item, idx) => (
                 <div
                   key={`${item}-${idx}`}
-                  className="flex items-center gap-1 px-3 py-2.5 hover:bg-slate-800/60 transition"
+                  className={`flex items-center gap-1 px-3 py-2.5 transition ${
+                    isLight ? 'hover:bg-[#f1f3f4]' : 'hover:bg-slate-800/60'
+                  }`}
                 >
                   <button
                     type="button"
                     onClick={() => handleSelectItem(item)}
                     className="flex-1 min-w-0 flex items-center gap-3 text-right"
                   >
-                    <Clock className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span className="text-sm text-slate-100 truncate">{item}</span>
+                    <Clock className={`w-4 h-4 shrink-0 ${isLight ? 'text-[#5f6368]' : 'text-slate-400'}`} />
+                    <span dir="auto" className={`text-sm truncate ${isLight ? 'text-[#202124]' : 'text-slate-100'}`}>{item}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleFillItem(item)}
-                    className="p-1.5 text-slate-400 hover:text-sky-300 hover:bg-slate-700/60 rounded-lg transition shrink-0"
-                    title="إدراج في شريط البحث"
+                    className={`p-1.5 rounded-lg transition shrink-0 ${
+                      isLight
+                        ? 'text-[#5f6368] hover:text-[#1a73e8] hover:bg-[#e8f0fe]'
+                        : 'text-slate-400 hover:text-sky-300 hover:bg-slate-700/60'
+                    }`}
+                    title="إدراج في شريط البحث (المؤشر في نهاية النص)"
                   >
                     <ArrowUpLeft className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
                     onClick={() => onRemoveHistoryItem(item)}
-                    className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-700/60 rounded-lg transition shrink-0"
+                    className={`p-1.5 rounded-lg transition shrink-0 ${
+                      isLight
+                        ? 'text-[#5f6368] hover:text-rose-600 hover:bg-rose-50'
+                        : 'text-slate-500 hover:text-rose-400 hover:bg-slate-700/60'
+                    }`}
                     title="حذف من السجل"
                   >
                     <X className="w-3.5 h-3.5" />

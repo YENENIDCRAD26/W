@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Lock,
   Unlock,
@@ -49,12 +49,20 @@ import {
   Trash2,
   Plus,
   Shield,
+  Layers,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { BrowserTab } from '../types/browser';
 import { classifySiteUrl, SiteClassification } from '../utils/siteClassifier';
 import type { DohProviderId } from './VpnTunnelModal';
 import { apiUrl } from '../utils/apiBase';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
+import {
+  readSafeSearchOff,
+  writeSafeSearchOff,
+  SETTINGS_CHANGED_EVENT,
+} from '../utils/urlHelpers';
 
 interface WebCanvasProps {
   activeTab: BrowserTab;
@@ -79,6 +87,7 @@ interface WebCanvasProps {
   routeOverride?: ConnectionRouteId;
   onRouteChange?: (next: ConnectionRouteId) => void;
   onOpenVpnModal?: () => void;
+  onRegisterBackHandler?: (fn: () => boolean) => () => void;
 }
 
 type WebDisplayLang = 'auto' | 'ar' | 'en';
@@ -149,10 +158,15 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       label: 'Bing',
       hostMatch: 'bing.com',
       isOnion: false,
-      buildUrl: (q: string) =>
-        q
-          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`
-          : `https://www.bing.com/?mkt=${mkt}${safeSearchOff ? '&adlt=off' : ''}`,
+      buildUrl: (q: string) => {
+        const hasAr = /[\u0600-\u06FF]/.test(q);
+        const bingMkt = lang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+        const bingCc = lang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+        const bingSetLang = lang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+        return q
+          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`
+          : `https://www.bing.com/?mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
+      },
     },
     {
       id: 'yandex',
@@ -463,6 +477,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   routeOverride,
   onRouteChange,
   onOpenVpnModal,
+  onRegisterBackHandler,
 }) => {
   const [webLang, setWebLang] = useState<WebDisplayLang>(() => {
     try {
@@ -471,7 +486,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     } catch {
       // ignore
     }
-    return 'auto';
+    return 'ar';
   });
   const [manualUnlocked, setManualUnlocked] = useState<boolean>(true);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -504,7 +519,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     }
   });
   const [alwaysSkipSiteNotice, setAlwaysSkipSiteNotice] = useState<boolean>(true);
-  const [safeSearchOff, setSafeSearchOff] = useState<boolean>(true);
+  const [safeSearchOff, setSafeSearchOff] = useState<boolean>(() => readSafeSearchOff());
   const [connectionRoute, setConnectionRoute] = useState<ConnectionRouteId>(() => {
     try {
       const saved = localStorage.getItem('alaghalab_conn_route_v1');
@@ -599,18 +614,168 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
       return [];
     }
   });
+  const [adblockWhitelist, setAdblockWhitelist] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('alaghalab_adblock_whitelist_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((h: any): h is string => typeof h === 'string' && h.length > 0).map((h) => h.toLowerCase())
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [detectedAdblockHost, setDetectedAdblockHost] = useState<string | null>(null);
   const [adPickerActive, setAdPickerActive] = useState<boolean>(false);
   const [showBlacklistModal, setShowBlacklistModal] = useState<boolean>(false);
   const [adBlockedToast, setAdBlockedToast] = useState<string | null>(null);
   const [newBlacklistInput, setNewBlacklistInput] = useState<string>('');
   const [newBlacklistScope, setNewBlacklistScope] = useState<'site' | 'global'>('site');
 
+  const isHostWhitelisted = (rawHost?: string) => {
+    if (!rawHost) return false;
+    const h = rawHost.toLowerCase().replace(/^www\./, '');
+    return adblockWhitelist.some((w) => {
+      const nw = w.toLowerCase().replace(/^www\./, '');
+      return h === nw || h.endsWith(`.${nw}`);
+    });
+  };
+
+  const toggleOriginWhitelist = (rawHost: string, forceAllow?: boolean) => {
+    const clean = rawHost.trim().toLowerCase().replace(/^www\./, '');
+    if (!clean) return;
+    setAdblockWhitelist((prev) => {
+      const exists = prev.includes(clean);
+      const shouldAllow = typeof forceAllow === 'boolean' ? forceAllow : !exists;
+      const next = shouldAllow
+        ? exists
+          ? prev
+          : [clean, ...prev]
+        : prev.filter((item) => item !== clean);
+      try {
+        localStorage.setItem('alaghalab_adblock_whitelist_v1', JSON.stringify(next));
+      } catch {}
+      if (iframeRef.current?.contentWindow) {
+        try {
+          iframeRef.current.contentWindow.postMessage(
+            {
+              type: 'alaghalab-apply-adblock',
+              enabled: adBlockEnabled && !shouldAllow,
+              rules: adBlacklist,
+              whitelistedHosts: next,
+            },
+            '*'
+          );
+        } catch {}
+      }
+      return next;
+    });
+    if (detectedAdblockHost && detectedAdblockHost.toLowerCase().replace(/^www\./, '') === clean) {
+      setDetectedAdblockHost(null);
+    }
+  };
+
   // Track the exact URL last requested by the iframe itself so React doesn't destroy/recreate it mid-navigation
   const [iframeSrcMap, setIframeSrcMap] = useState<Record<string, string>>({});
   const internalNavUrlsRef = React.useRef<Set<string>>(new Set());
+  const activeTabUrlRef = React.useRef<string>(activeTab.url);
+  activeTabUrlRef.current = activeTab.url;
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+  const popupIframeRef = React.useRef<HTMLIFrameElement | null>(null);
   const studioFeedRef = React.useRef<HTMLDivElement | null>(null);
   const studioVideoRefs = React.useRef<Record<number, HTMLVideoElement | null>>({});
+  const [activePopupWindow, setActivePopupWindow] = useState<{
+    popupId: string;
+    url?: string;
+    html?: string;
+    title?: string;
+    maximized?: boolean;
+  } | null>(null);
+  const [overlayDismissToast, setOverlayDismissToast] = useState<string | null>(null);
+
+  const closePopupWindow = useCallback(() => {
+    setActivePopupWindow((prev) => {
+      if (prev && iframeRef.current?.contentWindow) {
+        try {
+          iframeRef.current.contentWindow.postMessage(
+            { type: 'alaghalab-popup-closed', popupId: prev.popupId },
+            '*'
+          );
+        } catch {}
+      }
+      return null;
+    });
+  }, []);
+
+  const handleDismissFrontOverlays = useCallback(() => {
+    if (activePopupWindow) {
+      closePopupWindow();
+    }
+    if (iframeRef.current?.contentWindow) {
+      try {
+        iframeRef.current.contentWindow.postMessage({ type: 'alaghalab-dismiss-overlays' }, '*');
+        return;
+      } catch {}
+    }
+    setOverlayDismissToast(webLang === 'en' ? 'Overlay dismissal requested' : 'تم إرسال أمر إغلاق النوافذ');
+    window.setTimeout(() => setOverlayDismissToast(null), 2600);
+  }, [activePopupWindow, closePopupWindow, webLang]);
+
+  useEffect(() => {
+    const syncSafe = () => setSafeSearchOff(readSafeSearchOff());
+    window.addEventListener(SETTINGS_CHANGED_EVENT, syncSafe);
+    window.addEventListener('storage', syncSafe);
+    return () => {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, syncSafe);
+      window.removeEventListener('storage', syncSafe);
+    };
+  }, []);
+
+  const webCanvasBackRef = React.useRef<() => boolean>(() => false);
+  webCanvasBackRef.current = () => {
+    if (activePopupWindow) {
+      closePopupWindow();
+      return true;
+    }
+    if (activeLightbox) {
+      setActiveLightbox(null);
+      return true;
+    }
+    if (showVideoStudio) {
+      setShowVideoStudio(false);
+      return true;
+    }
+    if (showMediaPanel) {
+      setShowMediaPanel(false);
+      return true;
+    }
+    if (showBlacklistModal) {
+      setShowBlacklistModal(false);
+      return true;
+    }
+    if (adPickerActive) {
+      setAdPickerActive(false);
+      return true;
+    }
+    if (showFindBar) {
+      setShowFindBar(false);
+      return true;
+    }
+    if (showToolsPanel) {
+      setShowToolsPanel(false);
+      return true;
+    }
+    if (showRelatedBar) {
+      setShowRelatedBar(false);
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    return onRegisterBackHandler(() => webCanvasBackRef.current());
+  }, [onRegisterBackHandler]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -650,7 +815,9 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     const controller = new AbortController();
     setIsLoadingRelated(true);
     const reqUrl = apiUrl(
-      `/api/web-serp?q=${encodeURIComponent(q)}&tab=all&skipAi=1&unlock=1&safesearch=off`
+      `/api/web-serp?q=${encodeURIComponent(q)}&tab=all&skipAi=1&unlock=1&safesearch=${
+        safeSearchOff ? 'off' : 'on'
+      }`
     );
     fetch(reqUrl, { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
@@ -700,16 +867,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     };
   }, [showRelatedBar, activeTab.url, activeTab.title, relatedDataMap]);
 
-  const effectiveUiLang: 'ar' | 'en' =
-    webLang === 'ar' || webLang === 'en'
-      ? webLang
-      : ARABIC_RE.test(activeTab.title || '') ||
-        ARABIC_RE.test(activeTab.searchQuery || '') ||
-        activeTab.url.includes('ar.wikipedia.org') ||
-        activeTab.url.includes('mkt=ar-') ||
-        activeTab.url.includes('hl=ar')
-      ? 'ar'
-      : 'en';
+  const effectiveUiLang: 'ar' | 'en' = webLang === 'en' ? 'en' : 'ar';
   const uiDir: 'rtl' | 'ltr' = effectiveUiLang === 'ar' ? 'rtl' : 'ltr';
   const t = CANVAS_TEXT[effectiveUiLang];
   const searchEngines = getSearchEngines(effectiveUiLang, safeSearchOff);
@@ -812,11 +970,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   const handleToggleSafeSearchOff = (forceValue?: boolean) => {
     const next = typeof forceValue === 'boolean' ? forceValue : !safeSearchOff;
     setSafeSearchOff(next);
-    try {
-      localStorage.setItem('alaghalab_safesearch_off_v1', next ? '1' : '0');
-    } catch {
-      // ignore
-    }
+    writeSafeSearchOff(next);
     if (isExternalWebUrl(activeTab.url)) {
       internalNavUrlsRef.current.delete(activeTab.url);
       setIframeSrcMap((prev) => ({ ...prev, [activeTab.id]: activeTab.url }));
@@ -843,20 +997,49 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     }
   };
 
-  const handleApproveHost = (
-    host: string,
-    opts?: { withTranslateAr?: boolean; skipFutureNotices?: boolean }
-  ) => {
-    const normalized = host.toLowerCase();
-    if (normalized && !approvedHosts.includes(normalized)) {
-      const updated = [...approvedHosts, normalized].slice(-120);
-      setApprovedHosts(updated);
+  const syncedCookieHostsRef = useRef<Set<string>>(new Set());
+
+  const persistApprovedCookieHost = (rawHost: string, extraCookies?: Record<string, string>) => {
+    const normalized = rawHost.trim().toLowerCase();
+    if (!normalized) return;
+    setApprovedHosts((prev) => {
+      if (prev.includes(normalized)) return prev;
+      const updated = [...prev, normalized].slice(-120);
       try {
         localStorage.setItem('alaghalab_approved_hosts_v1', JSON.stringify(updated));
       } catch {
         // ignore
       }
+      return updated;
+    });
+    try {
+      const rawCookieHosts = localStorage.getItem('alaghalab_cookie_approved_v1');
+      const parsedCookieHosts = rawCookieHosts ? JSON.parse(rawCookieHosts) : [];
+      const arr: string[] = Array.isArray(parsedCookieHosts) ? parsedCookieHosts : [];
+      if (!arr.includes(normalized)) {
+        const nextCookieHosts = [...arr, normalized].slice(-200);
+        localStorage.setItem('alaghalab_cookie_approved_v1', JSON.stringify(nextCookieHosts));
+      }
+    } catch {
+      // ignore
     }
+    const hasExtra = Boolean(extraCookies && Object.keys(extraCookies).length > 0);
+    if (hasExtra || !syncedCookieHostsRef.current.has(normalized)) {
+      syncedCookieHostsRef.current.add(normalized);
+      fetch(apiUrl('/api/cookies/approve'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: normalized, cookies: extraCookies }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleApproveHost = (
+    host: string,
+    opts?: { withTranslateAr?: boolean; skipFutureNotices?: boolean }
+  ) => {
+    const normalized = host.toLowerCase();
+    persistApprovedCookieHost(normalized);
     if (opts?.skipFutureNotices) {
       setAlwaysSkipSiteNotice(true);
       try {
@@ -928,9 +1111,15 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
         setLoadingMap((prev) => ({ ...prev, [activeTab.id]: false }));
         setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
         if (onTabMetaUpdate && data.title) {
-          internalNavUrlsRef.current.add(data.url);
+          if (data.url !== activeTabUrlRef.current) {
+            internalNavUrlsRef.current.add(data.url);
+          }
           onTabMetaUpdate(activeTab.id, data.url, data.title);
         }
+        const loadedHost = getHostnameSafe(data.url).toLowerCase().replace(/^www\./, '');
+        const effectiveAdBlock =
+          adBlockEnabled &&
+          !adblockWhitelist.some((w) => loadedHost === w || loadedHost.endsWith(`.${w}`));
         if (iframeRef.current?.contentWindow) {
           try {
             iframeRef.current.contentWindow.postMessage(
@@ -938,7 +1127,12 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               '*'
             );
             iframeRef.current.contentWindow.postMessage(
-              { type: 'alaghalab-apply-adblock', enabled: adBlockEnabled, rules: adBlacklist },
+              {
+                type: 'alaghalab-apply-adblock',
+                enabled: effectiveAdBlock,
+                rules: adBlacklist,
+                whitelistedHosts: adblockWhitelist,
+              },
               '*'
             );
             if (autoTranslateAr) {
@@ -950,6 +1144,27 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           } catch {
             // ignore
           }
+        }
+      } else if (data.type === 'alaghalab-page-meta' && typeof data.url === 'string') {
+        setLoadingMap((prev) => ({ ...prev, [activeTab.id]: false }));
+        setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
+        if (onTabMetaUpdate && data.title) {
+          if (data.url !== activeTabUrlRef.current) {
+            internalNavUrlsRef.current.add(data.url);
+          }
+          onTabMetaUpdate(activeTab.id, data.url, data.title);
+        }
+        const imgs = Array.isArray(data.images)
+          ? data.images.filter((it: any) => it && typeof it.url === 'string' && /^https?:\/\//i.test(it.url))
+          : [];
+        const vids = Array.isArray(data.videos)
+          ? data.videos.filter((it: any) => it && typeof it.url === 'string' && /^https?:\/\//i.test(it.url))
+          : [];
+        if (imgs.length > 0 || vids.length > 0) {
+          setPageMediaMap((prev) => ({
+            ...prev,
+            [activeTab.id]: { url: data.url, images: imgs, videos: vids },
+          }));
         }
       } else if (data.type === 'alaghalab-ad-picked' && data.rule && typeof data.rule === 'object') {
         const pickedRule: AdBlacklistRule = {
@@ -1004,27 +1219,92 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
         }));
       } else if (data.type === 'alaghalab-find-result') {
         setFindNotFound(Boolean(data.query) && !data.found);
+      } else if (data.type === 'alaghalab-adblock-detected' && typeof data.host === 'string' && data.host) {
+        const cleanHost = data.host.toLowerCase().replace(/^www\./, '');
+        if (adBlockEnabled && !adblockWhitelist.includes(cleanHost)) {
+          setDetectedAdblockHost(cleanHost);
+        }
+      } else if (data.type === 'alaghalab-spa-url' && typeof data.url === 'string') {
+        internalNavUrlsRef.current.add(data.url);
+        if (onTabMetaUpdate) {
+          onTabMetaUpdate(activeTab.id, data.url, data.title || undefined, { pushHistory: true });
+        }
+      } else if (data.type === 'alaghalab-open-popup' && typeof data.popupId === 'string') {
+        setActivePopupWindow({
+          popupId: data.popupId,
+          url: typeof data.url === 'string' && data.url ? data.url : undefined,
+          html: typeof data.html === 'string' && data.html ? data.html : undefined,
+          title: typeof data.title === 'string' && data.title ? data.title : undefined,
+        });
+      } else if (data.type === 'alaghalab-close-popup') {
+        closePopupWindow();
+      } else if (data.type === 'alaghalab-popup-send-message') {
+        if (popupIframeRef.current?.contentWindow) {
+          try {
+            popupIframeRef.current.contentWindow.postMessage(
+              { type: 'alaghalab-popup-relay-message', payload: data.payload, origin: data.origin || activeTabUrlRef.current },
+              '*'
+            );
+          } catch {}
+        }
+      } else if (data.type === 'alaghalab-popup-opener-message') {
+        if (iframeRef.current?.contentWindow) {
+          try {
+            iframeRef.current.contentWindow.postMessage(
+              { type: 'alaghalab-popup-relay-message', payload: data.payload, origin: data.origin || activePopupWindow?.url || '' },
+              '*'
+            );
+          } catch {}
+        }
+      } else if (data.type === 'alaghalab-overlays-dismissed') {
+        const cnt = Number(data.count || 0);
+        setOverlayDismissToast(
+          cnt > 0
+            ? effectiveUiLang === 'en'
+              ? `Closed front overlay (${cnt})`
+              : `تم إغلاق النافذة الظاهرة أمام الموقع (${cnt})`
+            : effectiveUiLang === 'en'
+            ? 'Page scroll & controls unlocked'
+            : 'تم فك التجميد وتمرير الموقع'
+        );
+        window.setTimeout(() => setOverlayDismissToast(null), 2800);
+      } else if (data.type === 'alaghalab-cookie-approved' && typeof data.host === 'string' && data.host) {
+        const incomingCookies =
+          data.cookies && typeof data.cookies === 'object' && !Array.isArray(data.cookies)
+            ? (data.cookies as Record<string, string>)
+            : undefined;
+        persistApprovedCookieHost(data.host, incomingCookies);
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeTab.id, onTabMetaUpdate, autoTranslateAr, browserDarkMode, adBlockEnabled, adBlacklist]);
+  }, [activeTab.id, onTabMetaUpdate, autoTranslateAr, browserDarkMode, adBlockEnabled, adBlacklist, adblockWhitelist, closePopupWindow, activePopupWindow, effectiveUiLang]);
 
-  // Keep proxied iframe synchronized with Ad-Blocker rules & picker mode
+  // Keep proxied iframe synchronized with Ad-Blocker rules, per-origin whitelist & picker mode
   useEffect(() => {
     try {
       localStorage.setItem('alaghalab_adblock_enabled_v1', adBlockEnabled ? '1' : '0');
       localStorage.setItem('alaghalab_ad_blacklist_v1', JSON.stringify(adBlacklist));
+      localStorage.setItem('alaghalab_adblock_whitelist_v1', JSON.stringify(adblockWhitelist));
     } catch {}
+    const activeHost = getHostnameSafe(activeTab.url).toLowerCase().replace(/^www\./, '');
+    const effectiveEnabled =
+      adBlockEnabled &&
+      !adblockWhitelist.some((w) => activeHost === w || activeHost.endsWith(`.${w}`));
     if (iframeRef.current?.contentWindow) {
       try {
         iframeRef.current.contentWindow.postMessage(
-          { type: 'alaghalab-apply-adblock', enabled: adBlockEnabled, rules: adBlacklist },
+          {
+            type: 'alaghalab-apply-adblock',
+            enabled: effectiveEnabled,
+            rules: adBlacklist,
+            whitelistedHosts: adblockWhitelist,
+          },
           '*'
         );
       } catch {}
     }
-  }, [adBlockEnabled, adBlacklist, activeTab.id]);
+  }, [adBlockEnabled, adBlacklist, adblockWhitelist, activeTab.id, activeTab.url]);
 
   useEffect(() => {
     if (iframeRef.current?.contentWindow) {
@@ -1158,7 +1438,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     });
     setLoadingMap((prev) => ({ ...prev, [activeTab.id]: true }));
     setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
-  }, [activeTab.id, activeTab.url, frameReloadKey]);
+  }, [activeTab.id, activeTab.url, activeTab.historyIndex, frameReloadKey]);
 
   // Extract clean reader mode content when Reader Mode is toggled ON for an external URL
   useEffect(() => {
@@ -1279,10 +1559,21 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     const effectiveRoute: ConnectionRouteId = routeOverride || connectionRoute;
     const effectiveVpnRegion = vpnEnabled && vpnRegion ? vpnRegion : 'auto';
     const paneViewMode: 'desktop' | 'mobile' = inSplitPane ? 'mobile' : resolvedViewMode;
+    const isHostCookieAutoApproved =
+      alwaysSkipSiteNotice ||
+      (currentHostnameLower
+        ? approvedHosts.some(
+            (h) => currentHostnameLower === h || currentHostnameLower.endsWith(`.${h}`)
+          )
+        : false);
     const proxySrc =
       isLiveExternal && !needsPreViewNotice
         ? apiUrl(
-            `/api/browse?url=${encodeURIComponent(effectiveIframeUrl)}&lang=${encodeURIComponent(webLang)}&view=${paneViewMode}&unlock=1&safesearch=off&dark=${browserDarkMode ? '1' : '0'}&route=${encodeURIComponent(
+            `/api/browse?url=${encodeURIComponent(effectiveIframeUrl)}&lang=${encodeURIComponent(webLang)}&view=${paneViewMode}&unlock=1&safesearch=${
+              safeSearchOff ? 'off' : 'on'
+            }&dark=${browserDarkMode ? '1' : '0'}${
+              isHostCookieAutoApproved ? '&approved=1&cookieConsent=auto' : ''
+            }&route=${encodeURIComponent(
               effectiveRoute
             )}&doh=${encodeURIComponent(effectiveDoh)}&vpn=${vpnEnabled ? '1' : '0'}${
               effectiveVpnRegion !== 'auto' ? `&region=${encodeURIComponent(effectiveVpnRegion)}` : ''
@@ -1496,6 +1787,17 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     <span className="px-1 py-0.5 rounded-full bg-rose-600/60 text-white text-[9.5px] font-mono leading-none">
                       {adBlacklist.length}
                     </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissFrontOverlays}
+                  className={`${btnSizeCls} px-1.5 sm:px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap bg-amber-950/80 border-amber-600/60 text-amber-200 hover:bg-amber-800/80 hover:text-white`}
+                  title={effectiveUiLang === 'en' ? 'Close blocking overlay or popup in front of website' : 'غلق النافذة الظاهرة أمام الموقع (إعلانات/كوكيز/عوائق)'}
+                >
+                  <Layers className={`${iconCls} shrink-0`} />
+                  {!inSplitPane && (
+                    <span className="hidden sm:inline">{effectiveUiLang === 'en' ? 'Close Overlay' : 'إغلاق نافذة'}</span>
                   )}
                 </button>
               </>
@@ -1828,7 +2130,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                   if (findMode === 'page') {
                     sendPageFind(q, 'next');
                   } else {
-                    const url = `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${effectiveUiLang === 'en' ? 'en-US' : 'ar-SA'}${safeSearchOff ? '&adlt=off' : ''}`;
+                    const hasAr = /[\u0600-\u06FF]/.test(q);
+                    const bingMkt = effectiveUiLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+                    const bingCc = effectiveUiLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+                    const bingSetLang = effectiveUiLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+                    const url = `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
                     internalNavUrlsRef.current.delete(url);
                     setIframeSrcMap((prev) => ({ ...prev, [tab.id]: url }));
                     onNavigateInTab?.(tab.id, url);
@@ -1887,7 +2193,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                       onClick={() => {
                         const q = findQuery.trim() || extractQueryFromUrl(tab.url, tab.searchQuery);
                         if (!q) return;
-                        const url = `https://www.bing.com/images/search?q=${encodeURIComponent(q)}${safeSearchOff ? '&adlt=off' : ''}`;
+                        const hasAr = /[\u0600-\u06FF]/.test(q);
+                        const bingMkt = effectiveUiLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+                        const bingCc = effectiveUiLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+                        const bingSetLang = effectiveUiLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+                        const url = `https://www.bing.com/images/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
                         internalNavUrlsRef.current.delete(url);
                         setIframeSrcMap((prev) => ({ ...prev, [tab.id]: url }));
                         onNavigateInTab?.(tab.id, url);
@@ -1901,7 +2211,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                       onClick={() => {
                         const q = findQuery.trim() || extractQueryFromUrl(tab.url, tab.searchQuery);
                         if (!q) return;
-                        const url = `https://www.bing.com/videos/search?q=${encodeURIComponent(q)}${safeSearchOff ? '&adlt=off' : ''}`;
+                        const hasAr = /[\u0600-\u06FF]/.test(q);
+                        const bingMkt = effectiveUiLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
+                        const bingCc = effectiveUiLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
+                        const bingSetLang = effectiveUiLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
+                        const url = `https://www.bing.com/videos/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
                         internalNavUrlsRef.current.delete(url);
                         setIframeSrcMap((prev) => ({ ...prev, [tab.id]: url }));
                         onNavigateInTab?.(tab.id, url);
@@ -2120,6 +2434,41 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                 <span className="truncate max-w-[180px]">تم الحظر: {adBlockedToast}</span>
               </div>
             )}
+            {overlayDismissToast && (
+              <div className="absolute top-2 left-1/2 -translate-x-1/2 z-30 px-3 py-1 rounded-full bg-amber-950/95 border border-amber-500/70 text-amber-100 text-[10.5px] font-bold shadow-lg flex items-center gap-1.5 pointer-events-none">
+                <Layers className="w-3 h-3 text-amber-400 shrink-0" />
+                <span className="truncate max-w-[240px]">{overlayDismissToast}</span>
+              </div>
+            )}
+            {detectedAdblockHost && (
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[92%] flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl bg-amber-950/95 border border-amber-500/70 text-amber-100 text-[11px] shadow-xl">
+                <span className="font-bold">
+                  {effectiveUiLang === 'en'
+                    ? `Ad-blocker wall detected on ${detectedAdblockHost}`
+                    : `اكتُشفت رسالة مانع إعلانات في ${detectedAdblockHost}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    toggleOriginWhitelist(detectedAdblockHost, true);
+                    setFrameReloadKey((k) => k + 1);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[10.5px] transition"
+                >
+                  {effectiveUiLang === 'en'
+                    ? 'Disable for this site only'
+                    : 'إيقاف الحجب لهذا الموقع فقط'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetectedAdblockHost(null)}
+                  className="p-0.5 rounded hover:bg-amber-900/60 text-amber-200"
+                  title="إغلاق"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {isFrameLoading && (
               <>
                 <div className="absolute inset-x-0 top-0 z-20 h-0.5 bg-slate-800 overflow-hidden">
@@ -2196,12 +2545,16 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             >
               <iframe
                 ref={iframeRef}
-                key={`${tab.id}-${effectiveIframeUrl}-${webLang}-${paneViewMode}-${manualUnlocked ? 'u' : 's'}-${safeSearchOff ? 'ss0' : 'ss1'}-${effectiveRoute}-${effectiveDoh}-${effectiveVpnRegion}-${vpnEnabled ? 'v1' : 'v0'}-${frameReloadKey}`}
+                key={`${tab.id}-${webLang}-${paneViewMode}-${manualUnlocked ? 'u' : 's'}-${safeSearchOff ? 'ss0' : 'ss1'}-${effectiveRoute}-${effectiveDoh}-${effectiveVpnRegion}-${vpnEnabled ? 'v1' : 'v0'}-${frameReloadKey}`}
                 src={proxySrc}
                 title={tab.title}
                 sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-presentation"
-                allow="fullscreen; autoplay; clipboard-read; clipboard-write"
+                allow="fullscreen; autoplay; camera; microphone; display-capture; speaker-selection; clipboard-read; clipboard-write"
                 referrerPolicy="no-referrer"
+                onError={() => {
+                  setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
+                  setSlowLoadMap((prev) => ({ ...prev, [tab.id]: true }));
+                }}
                 onLoad={() => {
                   setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
                   setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
@@ -2212,7 +2565,12 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         '*'
                       );
                       iframeRef.current.contentWindow.postMessage(
-                        { type: 'alaghalab-apply-adblock', enabled: adBlockEnabled, rules: adBlacklist },
+                        {
+                          type: 'alaghalab-apply-adblock',
+                          enabled: adBlockEnabled && !isHostWhitelisted(currentHostnameLower),
+                          rules: adBlacklist,
+                          whitelistedHosts: adblockWhitelist,
+                        },
                         '*'
                       );
                       if (adPickerActive) {
@@ -2596,7 +2954,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                                 ) : (
                                   <iframe
                                     src={apiUrl(
-                                      `/api/browse?url=${encodeURIComponent(vid.url)}&lang=${encodeURIComponent(webLang)}&view=mobile&unlock=1&safesearch=off&dark=1`
+                                      `/api/browse?url=${encodeURIComponent(vid.url)}&lang=${encodeURIComponent(webLang)}&view=mobile&unlock=1&safesearch=${safeSearchOff ? 'off' : 'on'}&dark=${browserDarkMode ? '1' : '0'}`
                                     )}
                                     title={vid.title || 'Video'}
                                     sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-presentation"
@@ -2847,7 +3205,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         <iframe
                           key={current.url}
                           src={apiUrl(
-                            `/api/browse?url=${encodeURIComponent(current.url)}&lang=${encodeURIComponent(webLang)}&view=mobile&unlock=1&safesearch=off&dark=1`
+                            `/api/browse?url=${encodeURIComponent(current.url)}&lang=${encodeURIComponent(webLang)}&view=mobile&unlock=1&safesearch=${safeSearchOff ? 'off' : 'on'}&dark=${browserDarkMode ? '1' : '0'}`
                           )}
                           title={current.title || 'Video'}
                           sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-presentation"
@@ -3121,7 +3479,8 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                                   }
                                   className="group w-28 shrink-0 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 hover:border-purple-400/70 transition text-start"
                                 >
-                                  <div className="aspect-[4/3] bg-black overflow-hidden">
+                                  <div className="relative aspect-[4/3] bg-slate-950 overflow-hidden flex items-center justify-center">
+                                    <ImageIcon className="w-5 h-5 text-slate-600" />
                                     <img
                                       src={apiUrl(`/api/media?url=${encodeURIComponent(im.poster || im.url)}&inline=1&unlock=1`)}
                                       alt={im.title || ''}
@@ -3130,10 +3489,15 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                                         const el = e.currentTarget;
                                         if (el.dataset.fb !== '1') {
                                           el.dataset.fb = '1';
-                                          el.src = im.poster || im.url;
+                                          const fallback = im.poster || im.url;
+                                          if (fallback) {
+                                            el.src = fallback;
+                                            return;
+                                          }
                                         }
+                                        el.style.display = 'none';
                                       }}
-                                      className="w-full h-full object-cover object-top group-hover:scale-105 transition"
+                                      className="absolute inset-0 w-full h-full object-cover object-top group-hover:scale-105 transition"
                                     />
                                   </div>
                                   <p className="px-1.5 py-1 text-[10px] text-slate-300 truncate">
@@ -3161,8 +3525,9 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                                   onClick={() => openRelVideo(vid, relVideos, idx)}
                                   className="group w-36 shrink-0 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 hover:border-sky-400/70 transition text-start"
                                 >
-                                  <div className="relative aspect-video bg-black overflow-hidden">
-                                    {vid.poster ? (
+                                  <div className="relative aspect-video bg-slate-950 overflow-hidden flex items-center justify-center">
+                                    <VideoIcon className="w-5 h-5 text-slate-600" />
+                                    {vid.poster && (
                                       <img
                                         src={apiUrl(`/api/media?url=${encodeURIComponent(vid.poster)}&inline=1&unlock=1`)}
                                         alt={vid.title || ''}
@@ -3171,17 +3536,17 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                                           const el = e.currentTarget;
                                           if (el.dataset.fb !== '1') {
                                             el.dataset.fb = '1';
-                                            el.src = vid.poster || '';
+                                            if (vid.poster) {
+                                              el.src = vid.poster;
+                                              return;
+                                            }
                                           }
+                                          el.style.display = 'none';
                                         }}
-                                        className="w-full h-full object-cover object-top group-hover:scale-105 transition"
+                                        className="absolute inset-0 w-full h-full object-cover object-top group-hover:scale-105 transition"
                                       />
-                                    ) : (
-                                      <div className="w-full h-full flex items-center justify-center">
-                                        <Play className="w-5 h-5 text-slate-500" />
-                                      </div>
                                     )}
-                                    <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+                                    <span className="absolute inset-0 z-[2] flex items-center justify-center bg-black/25">
                                       <span className="w-6 h-6 rounded-full bg-black/70 border border-white/20 flex items-center justify-center">
                                         <Play className="w-3 h-3 text-white fill-white ms-0.5" />
                                       </span>
@@ -3511,6 +3876,72 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             </div>
           </div>
 
+          {/* Per-Origin AdBlock Whitelist Control (Single Source of Truth) */}
+          {currentHostForBlacklist && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-amber-950/25 border border-amber-800/50">
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-amber-200 truncate" dir="ltr">
+                  {currentHostForBlacklist}
+                </p>
+                <p className="text-[10px] text-slate-400">
+                  {isHostWhitelisted(currentHostForBlacklist)
+                    ? effectiveUiLang === 'en'
+                      ? 'Excluded from blocking on this site only'
+                      : 'مستثنى من الحجب لهذا الموقع فقط'
+                    : effectiveUiLang === 'en'
+                    ? 'Blocking rules apply to this site'
+                    : 'قواعد الحجب نشطة على هذا النطاق'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => toggleOriginWhitelist(currentHostForBlacklist)}
+                className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition ${
+                  isHostWhitelisted(currentHostForBlacklist)
+                    ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-500 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 border-amber-400 text-slate-950'
+                }`}
+              >
+                {isHostWhitelisted(currentHostForBlacklist)
+                  ? effectiveUiLang === 'en'
+                    ? 'Re-enable Blocking'
+                    : 'إعادة تفعيل الحجب للموقع'
+                  : effectiveUiLang === 'en'
+                  ? 'Disable for This Site Only'
+                  : 'إيقاف الحجب لهذا الموقع فقط'}
+              </button>
+            </div>
+          )}
+
+          {adblockWhitelist.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[10.5px] font-bold text-slate-300">
+                {effectiveUiLang === 'en'
+                  ? `Whitelisted Sites (${adblockWhitelist.length})`
+                  : `المواقع المستثناة (${adblockWhitelist.length})`}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {adblockWhitelist.map((host) => (
+                  <span
+                    key={host}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[10px] text-slate-200 font-mono"
+                    dir="ltr"
+                  >
+                    <span>{host}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleOriginWhitelist(host, false)}
+                      className="text-rose-400 hover:text-rose-300"
+                      title="إزالة الاستثناء"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           <form onSubmit={handleAddManualBlacklistRule} className="space-y-2">
             <div className="flex items-center gap-1.5">
               <input
@@ -3630,12 +4061,90 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     </div>
   ) : null;
 
+  const popupModal = activePopupWindow ? (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      dir={uiDir}
+    >
+      <div
+        className={`flex flex-col rounded-2xl bg-[#0f172a] border border-slate-700 shadow-2xl overflow-hidden transition-all ${
+          activePopupWindow.maximized ? 'w-full h-full' : 'w-full max-w-lg h-[82vh] max-h-[700px]'
+        }`}
+      >
+        <div className="px-3 py-2 bg-[#0b1120] border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-white truncate">
+                {activePopupWindow.title ||
+                  (effectiveUiLang === 'en' ? 'Sign-in / Chat Window' : 'نافذة تسجيل الدخول / الدردشة')}
+              </p>
+              {activePopupWindow.url && (
+                <p className="text-[10px] font-mono text-sky-300 truncate" dir="ltr">
+                  {activePopupWindow.url}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setActivePopupWindow((prev) => (prev ? { ...prev, maximized: !prev.maximized } : null))
+              }
+              className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white transition"
+              title={activePopupWindow.maximized ? 'تصغير' : 'تكبير'}
+            >
+              {activePopupWindow.maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={closePopupWindow}
+              className="p-1.5 rounded-lg bg-rose-950/80 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-800/60 transition"
+              title={effectiveUiLang === 'en' ? 'Close popup' : 'إغلاق النافذة'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 bg-white">
+          <iframe
+            ref={popupIframeRef}
+            key={activePopupWindow.popupId}
+            src={
+              activePopupWindow.url
+                ? apiUrl(
+                    `/api/browse?url=${encodeURIComponent(activePopupWindow.url)}&popupId=${encodeURIComponent(
+                      activePopupWindow.popupId
+                    )}&lang=${encodeURIComponent(webLang)}&view=${resolvedViewMode}&unlock=1&safesearch=${
+                      safeSearchOff ? 'off' : 'on'
+                    }&dark=${browserDarkMode ? '1' : '0'}&approved=1&cookieConsent=auto&route=${encodeURIComponent(
+                      routeOverride || connectionRoute
+                    )}&doh=${encodeURIComponent(vpnEnabled ? dohProvider : 'system')}&vpn=${
+                      vpnEnabled ? '1' : '0'
+                    }${vpnEnabled && vpnRegion && vpnRegion !== 'auto' ? `&region=${encodeURIComponent(vpnRegion)}` : ''}`
+                  )
+                : undefined
+            }
+            srcDoc={!activePopupWindow.url && activePopupWindow.html ? activePopupWindow.html : undefined}
+            title={activePopupWindow.title || 'Popup'}
+            sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-presentation"
+            allow="fullscreen; autoplay; camera; microphone; display-capture; speaker-selection; clipboard-read; clipboard-write"
+            referrerPolicy="no-referrer"
+            className="w-full h-full border-0"
+          />
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (isSplitView && secondTab) {
     const primaryBasis = splitRatio === 65 ? 'flex-[65]' : splitRatio === 35 ? 'flex-[35]' : 'flex-1';
     const secondaryBasis = splitRatio === 65 ? 'flex-[35]' : splitRatio === 35 ? 'flex-[65]' : 'flex-1';
     return (
       <div className="flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[#090d16]" dir={uiDir}>
         {blacklistModal}
+        {popupModal}
         {/* Ultra-Slim Responsive Split View Control Strip */}
         <div className="h-6 px-2 bg-[#0b1120] border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 text-[10px]">
           <div className="flex items-center gap-1.5 text-sky-300 font-bold min-w-0">
@@ -3685,6 +4194,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   return (
     <>
       {blacklistModal}
+      {popupModal}
       {renderSinglePage(activeTab, false)}
     </>
   );

@@ -19,7 +19,10 @@ import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -29,6 +32,7 @@ import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -50,6 +54,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -65,6 +71,7 @@ public class MainActivity extends BridgeActivity {
 
     private LocalGatewayServer localGateway;
     private volatile int localGatewayPort = 0;
+    private long lastBackPressMs = 0L;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -112,8 +119,74 @@ public class MainActivity extends BridgeActivity {
             settings.setDisplayZoomControls(false);
             settings.setCacheMode(WebSettings.LOAD_DEFAULT);
             settings.setJavaScriptCanOpenWindowsAutomatically(true);
+            String defaultUa = settings.getUserAgentString();
+            if (defaultUa != null && defaultUa.contains("; wv")) {
+                settings.setUserAgentString(defaultUa.replace("; wv", ""));
+            }
 
             webView.addJavascriptInterface(new AndroidNativeBridge(this), "AlaghalabAndroid");
+
+            // Safe WebViewClient: recover from renderer crashes and block hijack intents that kick users out of websites
+            this.bridge.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    if (request != null && request.getUrl() != null) {
+                        Uri uri = request.getUrl();
+                        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+                        if ("intent".equals(scheme)
+                            || "market".equals(scheme)
+                            || "vnd.youtube".equals(scheme)
+                            || "fb".equals(scheme)
+                            || "fb-messenger".equals(scheme)
+                            || "instagram".equals(scheme)
+                            || "twitter".equals(scheme)
+                            || "tiktok".equals(scheme)
+                            || "musically".equals(scheme)
+                            || "snapchat".equals(scheme)
+                            || "tg".equals(scheme)
+                            || "whatsapp".equals(scheme)
+                            || "snssdk".equals(scheme)) {
+                            runOnUiThread(() -> Toast.makeText(
+                                getApplicationContext(),
+                                "تم منع فتح تطبيق خارجي للحفاظ على بقائك داخل الموقع",
+                                Toast.LENGTH_SHORT
+                            ).show());
+                            return true;
+                        }
+                        if (!"http".equals(scheme) && !"https".equals(scheme) && !"about".equals(scheme) && !"data".equals(scheme) && !"blob".equals(scheme)) {
+                            return true;
+                        }
+                    }
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (request != null && !request.isForMainFrame()) {
+                        return;
+                    }
+                    super.onReceivedError(view, request, error);
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    // Recover in-place instead of letting Android terminate the app
+                    runOnUiThread(() -> {
+                        try {
+                            Toast.makeText(
+                                getApplicationContext(),
+                                "تمت إعادة تنشيط الصفحة بعد خطأ مؤقت",
+                                Toast.LENGTH_SHORT
+                            ).show();
+                            if (view != null) {
+                                view.reload();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
+                    return true;
+                }
+            });
 
             webView.setDownloadListener(new DownloadListener() {
                 @Override
@@ -184,8 +257,34 @@ public class MainActivity extends BridgeActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (bridge != null && bridge.getWebView() != null && bridge.getWebView().canGoBack()) {
-                    bridge.getWebView().goBack();
+                if (bridge != null && bridge.getWebView() != null) {
+                    WebView wv = bridge.getWebView();
+                    wv.evaluateJavascript(
+                        "(function(){try{return window.__alaghalabHandleBack?!!window.__alaghalabHandleBack():false;}catch(e){return false;}})()",
+                        result -> {
+                            if ("true".equals(result)) {
+                                return;
+                            }
+                            if (wv.canGoBack()) {
+                                wv.goBack();
+                                return;
+                            }
+                            long now = System.currentTimeMillis();
+                            if (now - lastBackPressMs < 2000L) {
+                                lastBackPressMs = 0L;
+                                setEnabled(false);
+                                getOnBackPressedDispatcher().onBackPressed();
+                                setEnabled(true);
+                            } else {
+                                lastBackPressMs = now;
+                                Toast.makeText(
+                                    getApplicationContext(),
+                                    "اضغط تراجع مرة أخرى للخروج",
+                                    Toast.LENGTH_SHORT
+                                ).show();
+                            }
+                        }
+                    );
                 } else {
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
@@ -366,9 +465,18 @@ public class MainActivity extends BridgeActivity {
         private ExecutorService pool;
         private volatile boolean running = false;
         private int port = 0;
+        private final ConcurrentHashMap<String, ConcurrentHashMap<String, String>> persistentCookieJar = new ConcurrentHashMap<>();
+        private final Set<String> approvedCookieHosts = ConcurrentHashMap.newKeySet();
 
         LocalGatewayServer(Context context) {
             this.appContext = context.getApplicationContext();
+            approvedCookieHosts.add("google.com");
+            approvedCookieHosts.add("youtube.com");
+            approvedCookieHosts.add("bing.com");
+            approvedCookieHosts.add("duckduckgo.com");
+            approvedCookieHosts.add("brave.com");
+            approvedCookieHosts.add("yandex.com");
+            approvedCookieHosts.add("wikipedia.org");
         }
 
         int startAndGetPort() throws IOException {
@@ -474,8 +582,10 @@ public class MainActivity extends BridgeActivity {
                     handleAssetProxy(out, params, reqHeaders);
                 } else if ("/api/xhr".equals(path)) {
                     handleXhrProxy(out, method, params, reqHeaders, reqBody);
+                } else if ("/api/cookies/approve".equals(path)) {
+                    handleApproveCookies(out, method, reqBody);
                 } else if ("/api/browse".equals(path)) {
-                    handleBrowseProxy(out, params);
+                    handleBrowseProxy(out, method, params, reqHeaders, reqBody);
                 } else {
                     String json = "{\"ok\":false,\"error\":\"Route not handled by local gateway: " + escapeJson(path) + "\"}";
                     sendResponse(out, 404, "Not Found", "application/json; charset=utf-8", null, json.getBytes(StandardCharsets.UTF_8));
@@ -501,7 +611,7 @@ public class MainActivity extends BridgeActivity {
             String ua = MOBILE_UA;
             String accept = "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7";
             String acceptLang = "ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7";
-            int timeoutMs = 15000;
+            int timeoutMs = 6000;
             Map<String, String> customHeaders = new HashMap<>();
 
             if ("POST".equals(method) && reqBody.length > 0) {
@@ -671,15 +781,222 @@ public class MainActivity extends BridgeActivity {
                 sendResponse(out, 400, "Bad Request", "application/json", null, "{\"error\":\"Invalid URL\"}".getBytes(StandardCharsets.UTF_8));
                 return;
             }
+            String reqMethod = method != null ? method.toUpperCase(Locale.US) : "GET";
+            if (!"GET".equals(reqMethod) && !"POST".equals(reqMethod) && !"PUT".equals(reqMethod)
+                && !"PATCH".equals(reqMethod) && !"DELETE".equals(reqMethod) && !"HEAD".equals(reqMethod)) {
+                sendResponse(out, 405, "Method Not Allowed", "application/json", null, "{\"error\":\"Method Not Allowed\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             String ref = params.get("ref");
-            Map<String, String> headers = buildBrowserHeaders(MOBILE_UA, "*/*", ref, null);
+            String acceptHdr = reqHeaders.containsKey("accept") ? reqHeaders.get("accept") : "*/*";
+            Map<String, String> headers = buildBrowserHeaders(MOBILE_UA, acceptHdr, ref, null);
             headers.put("Accept-Encoding", "gzip, deflate");
-            if (reqHeaders.containsKey("content-type")) headers.put("Content-Type", reqHeaders.get("content-type"));
-            UpstreamResult res = fetchUpstream(targetUrl, method, headers, reqBody.length > 0 ? reqBody : null, 15000, 5);
+            String[] safeForward = new String[]{"content-type", "authorization", "x-csrf-token", "x-xsrf-token", "x-requested-with", "x-api-key", "range"};
+            for (String hk : safeForward) {
+                if (reqHeaders.containsKey(hk)) {
+                    String hv = reqHeaders.get(hk);
+                    if (hv != null && hv.length() <= 4096) {
+                        headers.put(hk, hv.replace("\r", "").replace("\n", ""));
+                    }
+                }
+            }
+            boolean hasBody = ("POST".equals(reqMethod) || "PUT".equals(reqMethod) || "PATCH".equals(reqMethod) || "DELETE".equals(reqMethod))
+                && reqBody != null && reqBody.length > 0;
+            UpstreamResult res = fetchUpstream(targetUrl, reqMethod, headers, hasBody ? reqBody : null, 15000, 5);
+            if (res.finalUrl != null && isLoopbackHost(res.finalUrl)) {
+                sendResponse(out, 403, "Forbidden", "application/json", null, "{\"error\":\"Loopback blocked\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             sendResponse(out, res.status, "OK", res.contentType != null ? res.contentType : "application/json", null, res.body);
         }
 
-        private void handleBrowseProxy(OutputStream out, Map<String, String> params) throws IOException {
+        private boolean isHostCookieApproved(String host) {
+            if (host == null) return false;
+            String h = host.trim().toLowerCase(Locale.US);
+            if (approvedCookieHosts.contains(h)) return true;
+            for (String ap : approvedCookieHosts) {
+                if (h.equals(ap) || h.endsWith("." + ap)) return true;
+            }
+            return false;
+        }
+
+        private void approveCookieHost(String rawHost) {
+            if (rawHost == null) return;
+            String h = rawHost.trim().toLowerCase(Locale.US).replaceAll("^\\.+", "");
+            if (h.isEmpty() || h.length() > 253 || !h.matches("[a-z0-9.-]+") || "localhost".equals(h) || "127.0.0.1".equals(h)) {
+                return;
+            }
+            if (approvedCookieHosts.size() > 500) {
+                approvedCookieHosts.clear();
+                approvedCookieHosts.add("google.com");
+                approvedCookieHosts.add("youtube.com");
+                approvedCookieHosts.add("bing.com");
+            }
+            approvedCookieHosts.add(h);
+            String[] parts = h.split("\\.");
+            if (parts.length >= 2) {
+                approvedCookieHosts.add(parts[parts.length - 2] + "." + parts[parts.length - 1]);
+            }
+        }
+
+        private void handleApproveCookies(OutputStream out, String method, byte[] reqBody) throws IOException {
+            String host = "";
+            if ("POST".equals(method) && reqBody != null && reqBody.length > 0) {
+                try {
+                    JSONObject obj = new JSONObject(new String(reqBody, StandardCharsets.UTF_8));
+                    host = obj.optString("host", "").trim();
+                    if (host.isEmpty() && obj.has("url")) {
+                        host = new URL(obj.optString("url")).getHost();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (host.isEmpty()) {
+                sendResponse(out, 400, "Bad Request", "application/json; charset=utf-8", null, "{\"ok\":false,\"error\":\"Invalid host\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            approveCookieHost(host);
+            String json = "{\"ok\":true,\"host\":\"" + escapeJson(host.toLowerCase(Locale.US)) + "\"}";
+            sendResponse(out, 200, "OK", "application/json; charset=utf-8", null, json.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private String unwrapConsentRedirect(String rawUrl) {
+            try {
+                URL u = new URL(rawUrl);
+                String h = u.getHost().toLowerCase(Locale.US);
+                if (h.startsWith("consent.google.") || h.startsWith("consent.youtube.")) {
+                    String q = u.getQuery();
+                    if (q != null) {
+                        Map<String, String> qp = parseQuery(q);
+                        String cont = qp.get("continue");
+                        if (cont != null && (cont.startsWith("http://") || cont.startsWith("https://"))) {
+                            approveCookieHost(h.contains("youtube") ? "youtube.com" : "google.com");
+                            return cont;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return rawUrl;
+        }
+
+        private void storeSetCookieHeaders(URL url, HttpURLConnection conn) {
+            if (url == null || conn == null) return;
+            try {
+                String reqHost = url.getHost().toLowerCase(Locale.US);
+                Map<String, List<String>> hdrFields = conn.getHeaderFields();
+                if (hdrFields == null) return;
+                List<String> setCookies = new ArrayList<>();
+                for (Map.Entry<String, List<String>> entry : hdrFields.entrySet()) {
+                    if (entry.getKey() != null && "set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                        setCookies.addAll(entry.getValue());
+                    }
+                }
+                if (setCookies.isEmpty()) return;
+                CookieManager cm = CookieManager.getInstance();
+                for (String raw : setCookies) {
+                    if (raw == null || raw.trim().isEmpty()) continue;
+                    String[] segments = raw.split(";");
+                    String first = segments[0].trim();
+                    int eq = first.indexOf('=');
+                    if (eq <= 0) continue;
+                    String name = first.substring(0, eq).trim();
+                    String val = first.substring(eq + 1).trim();
+                    if (name.isEmpty()) continue;
+                    String targetHost = reqHost;
+                    for (int i = 1; i < segments.length; i++) {
+                        String seg = segments[i].trim();
+                        if (seg.toLowerCase(Locale.US).startsWith("domain=")) {
+                            String attrHost = seg.substring(7).trim().toLowerCase(Locale.US).replaceAll("^\\.+", "");
+                            if (!attrHost.isEmpty() && attrHost.contains(".") && (reqHost.equals(attrHost) || reqHost.endsWith("." + attrHost))) {
+                                targetHost = attrHost;
+                            }
+                            break;
+                        }
+                    }
+                    if (persistentCookieJar.size() > 400 && !persistentCookieJar.containsKey(targetHost)) {
+                        persistentCookieJar.clear();
+                    }
+                    ConcurrentHashMap<String, String> bucket = persistentCookieJar.computeIfAbsent(targetHost, k -> new ConcurrentHashMap<>());
+                    if (bucket.size() < 60 || bucket.containsKey(name)) {
+                        bucket.put(name, val);
+                    }
+                    if (cm != null) {
+                        try {
+                            cm.setCookie(url.toString(), raw);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        private String buildCookieHeaderForUrl(String urlStr, boolean autoAccept) {
+            try {
+                URL u = new URL(urlStr);
+                String host = u.getHost().toLowerCase(Locale.US);
+                StringBuilder sb = new StringBuilder();
+                Set<String> seen = new java.util.HashSet<>();
+
+                for (Map.Entry<String, ConcurrentHashMap<String, String>> entry : persistentCookieJar.entrySet()) {
+                    String k = entry.getKey();
+                    if (host.equals(k) || host.endsWith("." + k)) {
+                        for (Map.Entry<String, String> ck : entry.getValue().entrySet()) {
+                            if (seen.add(ck.getKey())) {
+                                if (sb.length() > 0) sb.append("; ");
+                                sb.append(ck.getKey()).append('=').append(ck.getValue());
+                            }
+                        }
+                    }
+                }
+
+                boolean shouldConsent = autoAccept || isHostCookieApproved(host);
+                List<String[]> defaults = new ArrayList<>();
+                if (host.endsWith("google.com") || host.matches(".*\\.google\\.[a-z]{2,3}(\\.[a-z]{2})?$")) {
+                    if (shouldConsent) {
+                        defaults.add(new String[]{"CONSENT", "YES+cb.20210720-07-p0.en+FX+410"});
+                        defaults.add(new String[]{"SOCS", "CAISHAgBEhJnd3NfMjAyNTAxMDctMF9SQzIaAmFyIAEaBgiA_MC2Bg"});
+                    }
+                    defaults.add(new String[]{"PREF", "f6=40000000&hl=ar"});
+                } else if (host.endsWith("youtube.com") || host.endsWith("youtu.be")) {
+                    if (shouldConsent) {
+                        defaults.add(new String[]{"CONSENT", "YES+cb.20210720-07-p0.en+FX+410"});
+                        defaults.add(new String[]{"SOCS", "CAISHAgBEhJnd3NfMjAyNTAxMDctMF9SQzIaAmFyIAEaBgiA_MC2Bg"});
+                    }
+                    defaults.add(new String[]{"PREF", "f2=8000000&hl=ar"});
+                } else if (host.endsWith("bing.com")) {
+                    defaults.add(new String[]{"SRCHHPGUSR", "ADLT=OFF&NRSLT=20&CW=412&CH=915&BRW=XW&BRH=MT&CC=GB"});
+                    defaults.add(new String[]{"BCP", "AD=1&AL=1&SM=1"});
+                    defaults.add(new String[]{"MSCC", "1"});
+                    defaults.add(new String[]{"_UR", "MC=1"});
+                    defaults.add(new String[]{"WLS", "C=1"});
+                    defaults.add(new String[]{"SRCHUSR", "DOB=20250101&T=1767000000"});
+                    defaults.add(new String[]{"_SS", "SID=1"});
+                    defaults.add(new String[]{"_EDGE_S", "mkt=en-GB&F=1"});
+                    defaults.add(new String[]{"_EDGE_CD", "u=en-GB"});
+                    defaults.add(new String[]{"MUIDB", "1"});
+                } else if (host.endsWith("instagram.com") && shouldConsent) {
+                    defaults.add(new String[]{"ig_cb", "2"});
+                    defaults.add(new String[]{"ig_nrcb", "1"});
+                }
+                if (shouldConsent) {
+                    defaults.add(new String[]{"OptanonAlertBoxClosed", "2026-01-01T00:00:00.000Z"});
+                    defaults.add(new String[]{"cookieconsent_status", "allow"});
+                }
+                for (String[] pair : defaults) {
+                    if (seen.add(pair[0])) {
+                        if (sb.length() > 0) sb.append("; ");
+                        sb.append(pair[0]).append('=').append(pair[1]);
+                    }
+                }
+                return sb.length() > 0 ? sb.toString() : null;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        private void handleBrowseProxy(OutputStream out, String method, Map<String, String> params, Map<String, String> reqHeaders, byte[] reqBody) throws IOException {
             String targetUrl = params.get("url");
             if (targetUrl == null || targetUrl.trim().isEmpty()) {
                 sendResponse(out, 400, "Bad Request", "text/html; charset=utf-8", null, "<h3>No URL provided</h3>".getBytes(StandardCharsets.UTF_8));
@@ -688,6 +1005,13 @@ public class MainActivity extends BridgeActivity {
             if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
                 targetUrl = "https://" + targetUrl;
             }
+            if ("1".equals(params.get("approved")) || "auto".equals(params.get("cookieConsent"))) {
+                try {
+                    approveCookieHost(new URL(targetUrl).getHost());
+                } catch (Exception ignored) {
+                }
+            }
+            targetUrl = unwrapConsentRedirect(targetUrl);
             if (isLoopbackHost(targetUrl)) {
                 sendResponse(out, 403, "Forbidden", "text/html; charset=utf-8", null, "<h3>Loopback access blocked</h3>".getBytes(StandardCharsets.UTF_8));
                 return;
@@ -696,34 +1020,121 @@ public class MainActivity extends BridgeActivity {
             String viewMode = "desktop".equals(params.get("view")) ? "desktop" : "mobile";
             boolean darkMode = !"0".equals(params.get("dark"));
             String ua = "desktop".equals(viewMode) ? DESKTOP_UA : MOBILE_UA;
+            String reqMethod = "POST".equals(method) ? "POST" : "GET";
             Map<String, String> headers = buildBrowserHeaders(ua, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", targetUrl, null);
             headers.put("Accept-Encoding", "gzip, deflate");
+            if ("POST".equals(reqMethod)) {
+                String ctReq = reqHeaders != null ? reqHeaders.get("content-type") : null;
+                headers.put("Content-Type", (ctReq != null && !ctReq.isEmpty()) ? ctReq : "application/x-www-form-urlencoded");
+            }
 
             UpstreamResult res;
             try {
-                res = fetchUpstream(targetUrl, "GET", headers, null, 18000, 6);
+                res = fetchUpstream(targetUrl, reqMethod, headers, "POST".equals(reqMethod) ? reqBody : null, 7000, 6);
             } catch (Exception e) {
-                String fallbackHtml = buildFallbackPage(targetUrl, "تعذر الاتصال بالموقع: " + e.getMessage());
+                String[] diag = classifyNetworkError(e);
+                String fallbackHtml = buildFallbackPage(targetUrl, diag[0], diag[1], diag[2], darkMode);
                 sendResponse(out, 200, "OK", "text/html; charset=utf-8", null, fallbackHtml.getBytes(StandardCharsets.UTF_8));
                 return;
             }
 
             String ct = res.contentType != null ? res.contentType.toLowerCase(Locale.US) : "";
             if (ct.startsWith("image/") || ct.startsWith("video/") || ct.startsWith("audio/") || ct.contains("application/pdf")) {
-                String mediaHtml = "<!doctype html><html><body style='margin:0;background:#090d16;display:flex;align-items:center;justify-content:center;min-height:100vh'>"
+                String mediaBg = darkMode ? "#090d16" : "#ffffff";
+                String mediaHtml = "<!doctype html><html><body style='margin:0;background:" + mediaBg + ";display:flex;align-items:center;justify-content:center;min-height:100vh'>"
                     + (ct.startsWith("image/")
                         ? "<img src='" + getProxyBase() + "/api/media?url=" + urlEncode(res.finalUrl) + "&inline=1' style='max-width:100%;max-height:100vh'/>"
                         : ct.startsWith("video/")
                         ? "<video src='" + getProxyBase() + "/api/media?url=" + urlEncode(res.finalUrl) + "&inline=1' controls autoplay playsinline style='max-width:100%;max-height:100vh'></video>"
-                        : "<a href='" + getProxyBase() + "/api/media?url=" + urlEncode(res.finalUrl) + "&download=1' style='color:#38bdf8;font-family:sans-serif'>تنزيل الملف</a>")
+                        : "<a href='" + getProxyBase() + "/api/media?url=" + urlEncode(res.finalUrl) + "&download=1' style='color:#1a73e8;font-family:sans-serif'>تنزيل الملف</a>")
                     + "</body></html>";
                 sendResponse(out, 200, "OK", "text/html; charset=utf-8", null, mediaHtml.getBytes(StandardCharsets.UTF_8));
                 return;
             }
 
             String html = new String(res.body, StandardCharsets.UTF_8);
-            if (res.status >= 403 && html.length() < 1500) {
-                String fallbackHtml = buildFallbackPage(res.finalUrl, "الموقع فرض حماية الوصول (" + res.status + ")");
+            boolean isCfError = (res.status >= 520 && res.status <= 526)
+                || html.contains("cf-error-details")
+                || html.contains("Error code 520")
+                || html.contains("Web server is returning an unknown error");
+
+            boolean isBlockedOrChallenge = res.status == 401 || res.status == 403 || res.status == 406 || res.status == 429 || res.status == 451
+                || html.contains("cf-challenge")
+                || html.contains("Just a moment")
+                || html.contains("Attention Required");
+
+            if (isCfError || isBlockedOrChallenge || res.status == 502 || res.status == 503 || res.status == 504) {
+                try {
+                    String altUa = DESKTOP_UA.equals(ua) ? MOBILE_UA : DESKTOP_UA;
+                    Map<String, String> retryHeaders = buildBrowserHeaders(altUa, "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", targetUrl, null);
+                    retryHeaders.put("Accept-Encoding", "gzip, deflate");
+                    retryHeaders.put("Sec-Fetch-Site", "none");
+                    retryHeaders.put("Upgrade-Insecure-Requests", "1");
+                    UpstreamResult retryRes = fetchUpstream(targetUrl, "GET", retryHeaders, null, 7500, 6);
+                    String retryHtml = new String(retryRes.body, StandardCharsets.UTF_8);
+                    boolean retryIsCfErr = (retryRes.status >= 520 && retryRes.status <= 526)
+                        || retryHtml.contains("cf-error-details")
+                        || retryHtml.contains("Web server is returning an unknown error")
+                        || retryHtml.contains("Just a moment");
+                    if (!retryIsCfErr && retryRes.status < 400) {
+                        res = retryRes;
+                        html = retryHtml;
+                        isCfError = false;
+                        isBlockedOrChallenge = false;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (res.finalUrl != null && res.finalUrl.toLowerCase(Locale.US).contains("bing.com")
+                    && (html.contains("strict Bing SafeSearch") || html.contains("البحث الآمن الصارم في Bing")
+                    || html.contains("لا توجد نتائج لـ") || html.contains("There are no results for") || html.contains("class=\"b_no\""))) {
+                try {
+                    String sep = res.finalUrl.contains("?") ? "&" : "?";
+                    String unfiltUrl = res.finalUrl.replaceAll("(?i)[&?](mkt|cc|setlang|adlt)=[^&]*", "") + sep + "adlt=off&mkt=en-GB&cc=GB&setlang=en";
+                    Map<String, String> bingRetryHeaders = buildBrowserHeaders(MOBILE_UA, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", unfiltUrl, null);
+                    bingRetryHeaders.put("Accept-Language", "en-GB,en;q=0.95");
+                    bingRetryHeaders.put("Accept-Encoding", "gzip, deflate");
+                    UpstreamResult unfiltRes = fetchUpstream(unfiltUrl, "GET", bingRetryHeaders, null, 7500, 6);
+                    String unfiltHtml = new String(unfiltRes.body, StandardCharsets.UTF_8);
+                    if (unfiltRes.status < 400 && !unfiltHtml.contains("class=\"b_no\"") && !unfiltHtml.contains("لا توجد نتائج لـ")) {
+                        res = unfiltRes;
+                        html = unfiltHtml;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (res.status == 404 || res.status == 410) {
+                String fallbackHtml = buildFallbackPage(
+                    res.finalUrl,
+                    "http_not_found",
+                    "الصفحة غير موجودة (" + res.status + ")",
+                    "أرجع الخادم رمز HTTP " + res.status + " — هذا يعني أن الرابط مفقود أو محذوف، وليس حظراً أو مشكلة في الشبكة.",
+                    darkMode
+                );
+                sendResponse(out, 200, "OK", "text/html; charset=utf-8", null, fallbackHtml.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (isBlockedOrChallenge && (res.status >= 400 || html.length() < 35000)) {
+                String fallbackHtml = buildFallbackPage(
+                    res.finalUrl,
+                    "access_blocked",
+                    "الموقع فرض حماية الوصول (" + res.status + ")",
+                    "رفض الخادم الطلب برمز HTTP " + res.status + " (جدار حماية Cloudflare أو حظر إقليمي). تمت إعادة المحاولة تلقائياً بملف تصفح بديل. يمكنك تجربة البحث عن بدائل مباشرة أو إعادة المحاولة.",
+                    darkMode
+                );
+                sendResponse(out, 200, "OK", "text/html; charset=utf-8", null, fallbackHtml.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (isCfError || (res.status >= 500 && html.length() < 12000)) {
+                String fallbackHtml = buildFallbackPage(
+                    res.finalUrl,
+                    "server_error",
+                    "خادم الموقع غير مستجيب مؤقتاً (" + res.status + ")",
+                    "أرجع خادم الموقع نفسه خطأ Cloudflare / HTTP " + res.status + ". تمت إعادة المحاولة تلقائياً بملف تصفح بديل. يمكنك المحاولة مجدداً أو البحث عن بدائل مباشرة.",
+                    darkMode
+                );
                 sendResponse(out, 200, "OK", "text/html; charset=utf-8", null, fallbackHtml.getBytes(StandardCharsets.UTF_8));
                 return;
             }
@@ -786,7 +1197,8 @@ public class MainActivity extends BridgeActivity {
         private String rewriteHtmlForGateway(String html, String baseUrl, boolean darkMode) {
             String baseOrigin = getProxyBase();
             String cleaned = html
-                .replaceAll("(?is)<meta[^>]+http-equiv=[\"'](?:Content-Security-Policy|X-Frame-Options)[\"'][^>]*>", "")
+                .replaceAll("(?is)<meta[^>]+http-equiv=[\"']?(?:Content-Security-Policy|X-Frame-Options|refresh)[\"']?[^>]*>", "")
+                .replaceAll("(?is)<meta[^>]+content=[\"'][^\"']*url\\s*=[^\"']*[\"'][^>]*http-equiv=[\"']?refresh[\"']?[^>]*>", "")
                 .replaceAll("(?i)\\sintegrity=[\"'][^\"']*[\"']", "")
                 .replaceAll("(?i)\\snonce=[\"'][^\"']*[\"']", "");
 
@@ -799,11 +1211,47 @@ public class MainActivity extends BridgeActivity {
             cleaned = rewriteHtmlAttrUrls(cleaned, "video", "src", baseUrl, baseOrigin + "/api/media?url=", "&inline=1&unlock=1");
             cleaned = rewriteHtmlAttrUrls(cleaned, "video", "poster", baseUrl, baseOrigin + "/api/media?url=", "&inline=1&unlock=1");
 
+            String inputGuardCss = darkMode
+                ? "<style id='alaghalab-input-guard-css'>"
+                    + "html,body{max-width:100vw !important;overflow-x:hidden !important;box-sizing:border-box;}"
+                    + "input[type='text'],input[type='search'],input[type='url'],input:not([type]),textarea,[contenteditable='true'],"
+                    + "input[type='text']:focus,input[type='search']:focus,input[type='url']:focus,input:not([type]):focus,textarea:focus,[contenteditable='true']:focus,"
+                    + "#sb_form_q,.b_searchbox,#sb_form_q:focus,.b_searchbox:focus{"
+                    + "color:#f8fafc !important;-webkit-text-fill-color:#f8fafc !important;opacity:1 !important;caret-color:#38bdf8 !important;}"
+                    + "#sb_form,.b_searchboxForm,.sbox{display:flex !important;align-items:center !important;max-width:calc(100vw - 24px) !important;width:min(640px,calc(100vw - 24px)) !important;min-height:48px !important;margin-left:auto !important;margin-right:auto !important;background:#1e293b !important;border:1px solid #334155 !important;border-radius:24px !important;box-sizing:border-box !important;}"
+                    + "#b_header{overflow:visible !important;}#sw_as{z-index:9999 !important;}"
+                    + "[role='dialog'],[aria-modal='true'],dialog[open]{max-width:min(96vw,680px) !important;max-height:94vh !important;overflow-y:auto !important;box-sizing:border-box !important;}"
+                    + "#sb_form_q,.b_searchbox{flex:1 1 auto !important;min-width:0 !important;min-height:44px !important;font-size:16px !important;background:transparent !important;border:none !important;box-shadow:none !important;unicode-bidi:plaintext !important;}"
+                    + "input::placeholder,textarea::placeholder,#sb_form_q::placeholder,.b_searchbox::placeholder{color:#94a3b8 !important;-webkit-text-fill-color:#94a3b8 !important;opacity:1 !important;}"
+                    + "</style>"
+                : "<style id='alaghalab-input-guard-css'>"
+                    + "html,body{max-width:100vw !important;overflow-x:hidden !important;box-sizing:border-box;}"
+                    + "input[type='text'],input[type='search'],input[type='url'],input:not([type]),textarea,[contenteditable='true'],"
+                    + "input[type='text']:focus,input[type='search']:focus,input[type='url']:focus,input:not([type]):focus,textarea:focus,[contenteditable='true']:focus,"
+                    + "#sb_form_q,.b_searchbox,#sb_form_q:focus,.b_searchbox:focus{"
+                    + "color:#111111 !important;-webkit-text-fill-color:#111111 !important;opacity:1 !important;caret-color:#1a73e8 !important;}"
+                    + "#sb_form,.b_searchboxForm,.sbox{display:flex !important;align-items:center !important;max-width:calc(100vw - 24px) !important;width:min(640px,calc(100vw - 24px)) !important;min-height:48px !important;margin-left:auto !important;margin-right:auto !important;border-radius:24px !important;box-sizing:border-box !important;}"
+                    + "#b_header{overflow:visible !important;}#sw_as{z-index:9999 !important;}"
+                    + "[role='dialog'],[aria-modal='true'],dialog[open]{max-width:min(96vw,680px) !important;max-height:94vh !important;overflow-y:auto !important;box-sizing:border-box !important;}"
+                    + "#sb_form_q,.b_searchbox{flex:1 1 auto !important;min-width:0 !important;min-height:44px !important;font-size:16px !important;background:transparent !important;border:none !important;box-shadow:none !important;unicode-bidi:plaintext !important;}"
+                    + "input::placeholder,textarea::placeholder,#sb_form_q::placeholder,.b_searchbox::placeholder{color:#6b7280 !important;-webkit-text-fill-color:#6b7280 !important;opacity:1 !important;}"
+                    + "</style>";
+
             String headInject = "<base href=\"" + escapeAttr(baseUrl) + "\" />"
                 + (darkMode
-                    ? "<style id='alaghalab-dark-css'>html,body{background:#0b1120 !important;color:#e2e8f0 !important;}a{color:#38bdf8 !important;}</style>"
-                    : "")
-                + "<style id='alaghalab-adblock-css'>[data-alaghalab-ad-blocked='1']{display:none !important;}</style>";
+                    ? "<style id='alaghalab-dark-css'>html,body{background:#0b1120 !important;color:#e2e8f0 !important;}body,div,p,li,dt,dd,blockquote,td,th,h1,h2,h3,h4,h5,h6{color:#e2e8f0 !important;}[role='alert'],[aria-live='assertive']{background:#450a0a !important;color:#fecaca !important;border-color:#dc2626 !important;}[role='alert'] *{color:#fecaca !important;}a{color:#38bdf8 !important;}</style>"
+                    : "<style id='alaghalab-light-css'>html,body{background:#ffffff;color:#111111;}</style>")
+                + inputGuardCss
+                + "<style id='alaghalab-media-clear-css'>"
+                + "img,video,picture,source,canvas,figure,figure img,a img,[role='img']{filter:none !important;-webkit-filter:none !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important;opacity:1 !important;mix-blend-mode:normal !important;}"
+                + "[class*='blur'],[class*='blurred'],[class*='nsfw'],[class*='sensitive'],[class*='spoiler'],[class*='censor'],[data-blur],[style*='blur(']{filter:none !important;-webkit-filter:none !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important;}"
+                + ".nsfw-overlay,.blur-overlay,.sensitive-overlay,.spoiler-overlay,.censor-overlay{display:none !important;opacity:0 !important;pointer-events:none !important;}"
+                + "</style>"
+                + "<style id='alaghalab-adblock-css'>"
+                + "[data-alaghalab-ad-blocked='1'],[data-alaghalab-dismissed='1'],#bnp_container,#bnp_cookie_banner,#bnp_overlay,#bnp_ttc_div,.bnp_banner,[id^='bnp_'],[class^='bnp_'],"
+                + "#onetrust-consent-sdk,#onetrust-banner-sdk,#CybotCookiebotDialog,.fc-consent-root,#qc-cmp2-container"
+                + "{display:none !important;visibility:hidden !important;pointer-events:none !important;opacity:0 !important;width:0 !important;height:0 !important;overflow:hidden !important;}"
+                + "</style>";
 
             if (cleaned.matches("(?is).*<head[^>]*>.*")) {
                 cleaned = cleaned.replaceFirst("(?is)(<head[^>]*>)", "$1\n" + Matcher.quoteReplacement(headInject));
@@ -811,7 +1259,7 @@ public class MainActivity extends BridgeActivity {
                 cleaned = headInject + "\n" + cleaned;
             }
 
-            String bridgeScript = buildClientBridgeScript(baseUrl, baseOrigin);
+            String bridgeScript = buildClientBridgeScript(baseUrl, baseOrigin, darkMode);
             if (cleaned.matches("(?is).*</body>.*")) {
                 cleaned = cleaned.replaceFirst("(?is)(</body>)", Matcher.quoteReplacement(bridgeScript) + "\n$1");
             } else {
@@ -839,23 +1287,171 @@ public class MainActivity extends BridgeActivity {
             return sb.toString();
         }
 
-        private String buildClientBridgeScript(String baseUrl, String proxyOrigin) {
+        private String buildClientBridgeScript(String baseUrl, String proxyOrigin, boolean darkMode) {
+            String darkParam = darkMode ? "1" : "0";
+            String fgColor = darkMode ? "#f8fafc" : "#111111";
+            String caretColor = darkMode ? "#38bdf8" : "#1a73e8";
             return "<script>(function(){"
                 + "var PROXY='" + proxyOrigin + "';"
                 + "var BASE=" + JSONObject.quote(baseUrl) + ";"
-                + "function toBrowse(u){return PROXY+'/api/browse?url='+encodeURIComponent(u)+'&view=mobile&unlock=1&safesearch=off&dark=1';}"
+                + "var DARK='" + darkParam + "';"
+                + "var FG='" + fgColor + "';"
+                + "var CARET='" + caretColor + "';"
+                + "function enforceInputVisibility(el){"
+                + "  if(!el||!el.style)return;"
+                + "  var t=(el.tagName||'').toLowerCase();"
+                + "  if(t==='input'||t==='textarea'||el.isContentEditable){"
+                + "    el.style.setProperty('color',FG,'important');"
+                + "    el.style.setProperty('-webkit-text-fill-color',FG,'important');"
+                + "    el.style.setProperty('opacity','1','important');"
+                + "    el.style.setProperty('caret-color',CARET,'important');"
+                + "    if(!el.getAttribute('dir'))el.setAttribute('dir','auto');"
+                + "  }"
+                + "}"
+                + "function isAuthDialogEl(el){try{if(!el||!el.closest)return false;var b=el.closest('[role=\"dialog\"],[aria-modal=\"true\"],dialog,form,[class*=\"modal\"],[class*=\"login\"],[class*=\"signup\"],[class*=\"auth\"]');if(!b)return false;if(b.querySelector('input[type=\"password\"],input[type=\"email\"],input[name*=\"password\" i],input[name*=\"username\" i],input[name*=\"login\" i]'))return true;var t=(b.textContent||'').slice(0,600);return /(تسجيل الدخول|إنشاء حساب|كلمة المرور|sign in|log in|sign up|create account)/i.test(t)&&!/(ملفات تعريف الارتباط|ملفات الارتباط|cookie|cookies)/i.test(t);}catch(e){}return false;}"
+                + "function hideOverlayEl(n){if(!n||!n.style||n===document.body||n===document.documentElement)return false;if(n.getAttribute('data-alaghalab-dismissed')==='1')return false;try{if(n.tagName==='DIALOG'&&typeof n.close==='function'){try{n.close();}catch(x){}}n.setAttribute('data-alaghalab-dismissed','1');n.setAttribute('aria-hidden','true');n.style.setProperty('display','none','important');n.style.setProperty('visibility','hidden','important');n.style.setProperty('opacity','0','important');n.style.setProperty('pointer-events','none','important');return true;}catch(e){return false;}}"
+                + "function dismissBlockingOverlaysNow(){"
+                + "  var cnt=0;"
+                + "  try{"
+                + "    var vw=window.innerWidth||document.documentElement.clientWidth||380,vh=window.innerHeight||document.documentElement.clientHeight||640;"
+                + "    var sel='[role=\"dialog\"],[aria-modal=\"true\"],dialog[open],#bnp_container,#onetrust-consent-sdk,#onetrust-banner-sdk,#CybotCookiebotDialog,.fc-consent-root,#qc-cmp2-container,[class*=\"backdrop\" i],[class*=\"overlay\" i],[class*=\"age-gate\" i],[class*=\"cookie\" i][class*=\"modal\" i],[class*=\"consent\" i][class*=\"modal\" i],[id*=\"cookie\" i],[id*=\"consent\" i]';"
+                + "    var list=document.querySelectorAll(sel);"
+                + "    for(var i=0;i<list.length;i++){var el=list[i];if(!el||el.tagName==='HEADER'||el.tagName==='NAV'||el.tagName==='MAIN')continue;var st=window.getComputedStyle?window.getComputedStyle(el):null;if(st&&st.display==='none')continue;if(hideOverlayEl(el))cnt++;}"
+                + "    var cands=document.querySelectorAll('div,section,aside');"
+                + "    for(var j=0;j<cands.length&&j<800;j++){var c=cands[j];if(!c||c.id==='root'||c.id==='app'||c.getAttribute('data-alaghalab-dismissed')==='1')continue;var cs=window.getComputedStyle?window.getComputedStyle(c):null;if(!cs||cs.display==='none'||(cs.position!=='fixed'&&cs.position!=='sticky'))continue;var zi=parseInt(cs.zIndex||'0',10)||0;if(zi<9)continue;var r=c.getBoundingClientRect();if(r.width<80||r.height<70)continue;var hs=((c.id||'')+' '+(typeof c.className==='string'?c.className:'')).toLowerCase();if(r.top<=24&&r.height<=96&&!/(cookie|consent|popup|modal|gate|promo|banner)/i.test(hs))continue;if(c.querySelector('video')&&!/(modal|popup|cookie|consent|overlay|gate)/i.test(hs))continue;if((r.width>=vw*0.6&&r.height>=vh*0.45)||(r.width>=vw*0.4&&r.height>=vh*0.2&&/(modal|popup|dialog|consent|cookie|overlay|backdrop|gate|blocker)/i.test(hs))){if(hideOverlayEl(c))cnt++;}}"
+                + "    var w=[document.documentElement,document.body,document.getElementById('root'),document.getElementById('app')];"
+                + "    for(var k=0;k<w.length;k++){if(w[k]&&w[k].style){w[k].removeAttribute('inert');w[k].style.removeProperty('overflow');w[k].style.removeProperty('overflow-y');w[k].style.removeProperty('position');w[k].style.removeProperty('filter');w[k].style.removeProperty('pointer-events');if(w[k].classList)w[k].classList.remove('modal-open','overflow-hidden','no-scroll','bnp_no_scroll');}}"
+                + "  }catch(e){}"
+                + "  return cnt;"
+                + "}"
+                + "var CONSENT_DONE=false;"
+                + "function approveCookieHostLocally(h){if(!h)return;try{var arr=JSON.parse(localStorage.getItem('alaghalab_cookie_approved_v1')||'[]');if(!Array.isArray(arr))arr=[];if(arr.indexOf(h)===-1){arr.push(h);localStorage.setItem('alaghalab_cookie_approved_v1',JSON.stringify(arr.slice(-200)));}}catch(e){}try{fetch(PROXY+'/api/cookies/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:h})}).catch(function(){});}catch(e){}try{window.parent&&window.parent.postMessage({type:'alaghalab-cookie-approved',host:h},'*');}catch(e){}}"
+                + "function tryAutoAcceptCookies(){"
+                + "  if(CONSENT_DONE)return;"
+                + "  var h='';try{h=new URL(BASE).hostname.toLowerCase();}catch(e){}"
+                + "  if(!h)return;"
+                + "  try{"
+                + "    var lk='alaghalab_cc_ts_'+h+'_'+(location.pathname||'');var pt=Number(sessionStorage.getItem(lk)||'0');"
+                + "    if(pt&&(Date.now()-pt)<12000)return;"
+                + "    var tgt=null;"
+                + "    var gIn=document.querySelector('form[action*=\"consent.google.com/save\"] input[name=\"set_aps\"][value=\"true\"],form[action*=\"consent.youtube.com/save\"] input[name=\"set_aps\"][value=\"true\"]');"
+                + "    if(gIn&&gIn.form)tgt=gIn.form.querySelector('button[type=\"submit\"],input[type=\"submit\"],button');"
+                + "    if(!tgt){var ds=['#L2AGLb','#onetrust-accept-btn-handler','#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll','.fc-cta-consent','#bnp_btn_accept','a#bnp_btn_accept','.bnp_btn_accept','.msccBannerV2 .cc_b_ok','[data-cookiebanner=\"accept_button\"]'];for(var k=0;k<ds.length;k++){var c=document.querySelector(ds[k]);if(c&&c.offsetParent!==null&&!isAuthDialogEl(c)){tgt=c;break;}}}"
+                + "    if(!tgt){var btns=document.querySelectorAll('button,[role=\"button\"],input[type=\"submit\"],input[type=\"button\"]');var re=/^(قبول الكل|قبول جميع ملفات تعريف الارتباط|السماح بكل ملفات تعريف الارتباط|السماح بجميع ملفات تعريف الارتباط|accept all|accept all cookies|allow all|allow all cookies|i agree|accept cookies|accept & continue|ik ga akkoord|alles accepteren)$/i;for(var q=0;q<btns.length;q++){var b2=btns[q];if(!b2||b2.offsetParent===null||isAuthDialogEl(b2))continue;var t2=(b2.textContent||b2.value||b2.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();if(re.test(t2)){tgt=b2;break;}}}"
+                + "    if(tgt){CONSENT_DONE=true;sessionStorage.setItem(lk,String(Date.now()));var cr=tgt.closest?tgt.closest('[role=\"dialog\"],[aria-modal=\"true\"],dialog,[class*=\"cookie\" i],[class*=\"consent\" i],[class*=\"modal\" i]'):null;approveCookieHostLocally(h);tgt.click();if(cr&&!isAuthDialogEl(cr)){setTimeout(function(){try{if(cr&&cr.offsetParent!==null&&/(cookie|cookies|consent|الارتباط)/i.test(cr.textContent||'')){hideOverlayEl(cr);}}catch(e){}},3200);}}"
+                + "  }catch(e){}"
+                + "}"
+                + "function purgeBannersAndEnhance(){"
+                + "  try{"
+                + "    tryAutoAcceptCookies();"
+                + "    var b=document.querySelectorAll('#bnp_container,#bnp_cookie_banner,#bnp_overlay,#bnp_ttc_div,.bnp_banner,.msccBannerV2,#msccBannerV2,.b_cookie_banner,[id^=\"bnp_\"],#onetrust-consent-sdk,#onetrust-banner-sdk,#CybotCookiebotDialog,.fc-consent-root');"
+                + "    for(var i=0;i<b.length;i++){b[i].style.setProperty('display','none','important');b[i].style.setProperty('pointer-events','none','important');}"
+                + "    if(document.body&&document.body.classList)document.body.classList.remove('bnp_no_scroll');"
+                + "    if(document.documentElement&&document.documentElement.classList)document.documentElement.classList.remove('bnp_no_scroll');"
+                + "    var qs=document.querySelectorAll('#sb_form_q,.b_searchbox,input[name=\"q\"],textarea[name=\"q\"]');"
+                + "    for(var j=0;j<qs.length;j++){var q=qs[j];q.setAttribute('dir','auto');q.setAttribute('autocomplete','off');q.setAttribute('spellcheck','false');q.setAttribute('enterkeyhint','search');enforceInputVisibility(q);}"
+                + "    var md=document.querySelectorAll('img,video,picture,canvas,[style*=\"blur(\"],[class*=\"blur\"],[class*=\"nsfw\"],[class*=\"sensitive\"],[data-blur]');"
+                + "    for(var m=0;m<md.length;m++){var el=md[m];if(!el||!el.style)continue;if(el.tagName==='IMG'||el.tagName==='VIDEO'||el.tagName==='PICTURE'||el.tagName==='CANVAS'){el.style.setProperty('filter','none','important');el.style.setProperty('-webkit-filter','none','important');el.style.setProperty('opacity','1','important');el.style.setProperty('visibility','visible','important');}else{el.style.setProperty('filter','none','important');el.style.setProperty('backdrop-filter','none','important');el.style.setProperty('-webkit-backdrop-filter','none','important');}}"
+                + "  }catch(e){}"
+                + "}"
+                + "purgeBannersAndEnhance();"
+                + "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',purgeBannersAndEnhance,{once:true});}"
+                + "if(typeof MutationObserver!=='undefined'){try{var bo=new MutationObserver(purgeBannersAndEnhance);bo.observe(document.documentElement,{childList:true,subtree:true});setTimeout(function(){try{bo.disconnect();}catch(e){}},15000);}catch(e){}}"
+                + "document.addEventListener('focusin',function(e){enforceInputVisibility(e.target);},true);"
+                + "document.addEventListener('compositionstart',function(e){var el=e.target;if(el){el.dataset.alaghalabComposing='1';enforceInputVisibility(el);}},true);"
+                + "document.addEventListener('compositionend',function(e){var el=e.target;if(el){el.dataset.alaghalabComposing='0';enforceInputVisibility(el);}},true);"
+                + "function toBrowse(u){return PROXY+'/api/browse?url='+encodeURIComponent(u)+'&view=mobile&unlock=1&safesearch=off&approved=1&dark='+DARK;}"
+                + "function isProxiedUrl(u){try{var pu=new URL(u,location.href);return pu.origin===PROXY&&pu.pathname.indexOf('/api/')===0;}catch(e){return false;}}"
+                + "function navInFrame(abs){"
+                + "  try{window.parent&&window.parent.postMessage({type:'alaghalab-navigate',url:abs},'*');}catch(x){}"
+                + "  location.href=toBrowse(abs);"
+                + "}"
+                + "var BLK_HDR={'host':1,'origin':1,'referer':1,'cookie':1,'connection':1,'content-length':1,'accept-encoding':1,'user-agent':1,'sec-fetch-site':1,'sec-fetch-mode':1,'sec-fetch-dest':1};"
+                + "function cleanHdrs(rh){if(!rh)return undefined;var o={};try{if(typeof Headers!=='undefined'&&rh instanceof Headers){rh.forEach(function(v,k){if(!BLK_HDR[k.toLowerCase()])o[k]=v;});return o;}if(typeof rh==='object'){Object.keys(rh).forEach(function(k){if(!BLK_HDR[k.toLowerCase()])o[k]=rh[k];});return o;}}catch(e){}return undefined;}"
+                + "function xhrUrl(u){return PROXY+'/api/xhr?url='+encodeURIComponent(u)+'&ref='+encodeURIComponent(BASE);}"
+                + "try{"
+                + "  if(typeof window.fetch==='function'){var oF=window.fetch.bind(window);window.fetch=function(inp,init){try{var isR=typeof Request!=='undefined'&&inp instanceof Request;var ru=typeof inp==='string'?inp:(inp&&inp.url?inp.url:'');if(ru&&ru.indexOf('data:')!==0&&ru.indexOf('blob:')!==0&&!isProxiedUrl(ru)){var au=new URL(ru,BASE).href;if(au.indexOf('http')===0){var ni=init?Object.assign({},init):{};if(isR){if(!ni.method&&inp.method)ni.method=inp.method;if(!ni.headers&&inp.headers)ni.headers=inp.headers;if(ni.headers)ni.headers=cleanHdrs(ni.headers);delete ni.integrity;delete ni.mode;if(ni.body===undefined&&inp.method&&inp.method!=='GET'&&inp.method!=='HEAD'){return inp.clone().arrayBuffer().then(function(ab){if(ab&&ab.byteLength>0)ni.body=ab;return oF(xhrUrl(au),ni);}).catch(function(){return oF(xhrUrl(au),ni);});}}else{if(ni.headers)ni.headers=cleanHdrs(ni.headers);delete ni.integrity;delete ni.mode;}return oF(xhrUrl(au),ni);}}}catch(e){}return oF(inp,init);};}"
+                + "  if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){var oSb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){try{if(typeof u==='string'&&u&&!isProxiedUrl(u)){var au=new URL(u,BASE).href;if(au.indexOf('http')===0)return oSb(xhrUrl(au),d);}}catch(e){}return oSb(u,d);};}"
+                + "  if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype){var oXo=XMLHttpRequest.prototype.open,oXs=XMLHttpRequest.prototype.setRequestHeader;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);try{if(typeof u==='string'&&u&&u.indexOf('data:')!==0&&u.indexOf('blob:')!==0&&!isProxiedUrl(u)){var au=new URL(u,BASE).href;if(au.indexOf('http')===0)a[1]=xhrUrl(au);}}catch(e){}return oXo.apply(this,a);};if(oXs){XMLHttpRequest.prototype.setRequestHeader=function(k,v){if(k&&BLK_HDR[String(k).toLowerCase()])return;return oXs.call(this,k,v);};}}"
+                + "}catch(e){}"
+                + "var POPUPS={};"
+                + "try{"
+                + "  var pPid='';try{pPid=new URL(location.href).searchParams.get('popupId')||'';}catch(e){}"
+                + "  if(pPid&&window.parent){try{window.close=function(){window.parent.postMessage({type:'alaghalab-close-popup',popupId:pPid},'*');};if(!window.opener){window.opener={closed:false,location:{href:BASE},focus:function(){},blur:function(){},postMessage:function(pl){window.parent.postMessage({type:'alaghalab-popup-opener-message',popupId:pPid,payload:pl,origin:BASE},'*');}};}}catch(e){}}"
+                + "}catch(e){}"
+                + "window.addEventListener('message',function(ev){var d=ev&&ev.data;if(!d||typeof d!=='object')return;if(d.type==='alaghalab-dismiss-overlays'){var c=dismissBlockingOverlaysNow();try{window.parent&&window.parent.postMessage({type:'alaghalab-overlays-dismissed',count:c},'*');}catch(e){}}else if(d.type==='alaghalab-popup-closed'&&d.popupId&&POPUPS[d.popupId]){POPUPS[d.popupId].closed=true;}else if(d.type==='alaghalab-popup-relay-message'){try{window.dispatchEvent(new MessageEvent('message',{data:d.payload,origin:d.origin||BASE}));}catch(e){}}});"
+                + "try{"
+                + "  window.onbeforeunload=null;"
+                + "  Object.defineProperty(window,'onbeforeunload',{configurable:true,get:function(){return null;},set:function(){}});"
+                + "}catch(err){}"
+                + "try{"
+                + "  window.open=function(u,n){"
+                + "    var pid='pop_'+Date.now()+'_'+Math.random().toString(36).slice(2,6);"
+                + "    var abs='';try{if(u&&u!=='about:blank')abs=new URL(u,BASE).href;}catch(e){}"
+                + "    var buf='',st={closed:false,name:n||'',focus:function(){},blur:function(){},close:function(){st.closed=true;try{window.parent&&window.parent.postMessage({type:'alaghalab-close-popup',popupId:pid},'*');}catch(e){}},postMessage:function(pl){try{window.parent&&window.parent.postMessage({type:'alaghalab-popup-send-message',popupId:pid,payload:pl,origin:BASE},'*');}catch(e){}},document:{open:function(){buf='';},write:function(h){buf+=String(h||'');},writeln:function(h){buf+=String(h||'')+'\\n';},close:function(){try{window.parent&&window.parent.postMessage({type:'alaghalab-open-popup',popupId:pid,html:buf,url:abs},'*');}catch(e){}}},location:{href:abs||'about:blank',assign:function(nu){try{var na=new URL(nu,BASE).href;st.location.href=na;window.parent&&window.parent.postMessage({type:'alaghalab-open-popup',popupId:pid,url:na},'*');}catch(e){}},replace:function(nu){st.location.assign(nu);}}};"
+                + "    POPUPS[pid]=st;"
+                + "    if(abs&&abs.indexOf('http')===0){try{window.parent&&window.parent.postMessage({type:'alaghalab-open-popup',popupId:pid,url:abs,title:n||abs},'*');}catch(e){}}"
+                + "    return st;"
+                + "  };"
+                + "}catch(err){}"
+                + "try{"
+                + "  var oPs=history.pushState.bind(history),oRs=history.replaceState.bind(history);"
+                + "  function syncH(fn,st,ti,url){var args=[st,ti||''];if(url!==undefined&&url!==null){try{var res=new URL(String(url),BASE);BASE=res.href;if(res.origin===new URL(BASE).origin)args.push(toBrowse(res.href));window.parent&&window.parent.postMessage({type:'alaghalab-spa-url',url:res.href,title:document.title||''},'*');}catch(e){}}return fn.apply(history,args);}"
+                + "  history.pushState=function(s,t,u){return syncH(oPs,s,t,u);};"
+                + "  history.replaceState=function(s,t,u){return syncH(oRs,s,t,u);};"
+                + "}catch(e){}"
                 + "document.addEventListener('click',function(e){"
+                + "  if(e.defaultPrevented)return;"
                 + "  var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
                 + "  if(!a)return;"
                 + "  var h=a.getAttribute('href')||'';"
-                + "  if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
-                + "  try{var abs=new URL(h,BASE).href;if(abs.indexOf('http')===0&&abs.indexOf(PROXY)!==0){e.preventDefault();location.href=toBrowse(abs);}}catch(err){}"
-                + "},true);"
+                + "  if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0||h.indexOf('mailto:')===0||h.indexOf('tel:')===0)return;"
+                + "  try{"
+                + "    var abs=new URL(h,BASE).href;"
+                + "    if(abs.split('#')[0]===BASE.split('#')[0]&&abs.indexOf('#')!==-1)return;"
+                + "    if(abs.indexOf('http')===0&&abs.indexOf(PROXY)!==0){"
+                + "      e.preventDefault();"
+                + "      a.removeAttribute('target');"
+                + "      navInFrame(abs);"
+                + "    }"
+                + "  }catch(err){}"
+                + "},false);"
+                + "document.addEventListener('submit',function(e){"
+                + "  if(e.defaultPrevented)return;"
+                + "  var f=e.target;"
+                + "  if(!f||!f.tagName||f.tagName.toLowerCase()!=='form'||f.getAttribute('data-alaghalab-px')==='1')return;"
+                + "  var m=(f.getAttribute('method')||'get').toLowerCase();"
+                + "  var rawAct=f.getAttribute('action')||BASE;"
+                + "  try{"
+                + "    var actUrl=new URL(rawAct,BASE);"
+                + "    if(actUrl.protocol.indexOf('http')!==0||actUrl.href.indexOf(PROXY)===0)return;"
+                + "    var fd=new FormData(f);"
+                + "    if(e.submitter&&e.submitter.name){try{fd.append(e.submitter.name,e.submitter.value||'');}catch(sx){}}"
+                + "    if(m==='get'){"
+                + "      var rep={};fd.forEach(function(v,k){if(typeof v==='string'){if(!rep[k]){rep[k]=1;actUrl.searchParams.set(k,v);}else{actUrl.searchParams.append(k,v);}}});"
+                + "      e.preventDefault();"
+                + "      navInFrame(actUrl.href);"
+                + "    }else if(m==='post'){"
+                + "      e.preventDefault();"
+                + "      try{window.parent&&window.parent.postMessage({type:'alaghalab-navigate',url:actUrl.href},'*');}catch(x){}"
+                + "      var tf=document.createElement('form');tf.method='POST';tf.action=toBrowse(actUrl.href)+'&nocache=1';tf.setAttribute('data-alaghalab-px','1');tf.style.display='none';"
+                + "      fd.forEach(function(v,k){if(typeof v==='string'){var ip=document.createElement('input');ip.type='hidden';ip.name=k;ip.value=v;tf.appendChild(ip);}});"
+                + "      (document.body||document.documentElement).appendChild(tf);tf.submit();"
+                + "    }"
+                + "  }catch(err){}"
+                + "},false);"
                 + "function collectMeta(){"
                 + "  try{"
+                + "    document.querySelectorAll('input[type=\"text\"],input[type=\"search\"],input:not([type]),textarea,[contenteditable=\"true\"]').forEach(enforceInputVisibility);"
                 + "    var imgs=[],seenI={};document.querySelectorAll('img').forEach(function(el){var s=el.getAttribute('data-src')||el.src;if(!s||s.indexOf('data:')===0)return;try{var u=new URL(s,BASE);if(u.pathname==='/api/media'&&u.searchParams.get('url'))s=u.searchParams.get('url');}catch(x){}if(!seenI[s]&&imgs.length<40){seenI[s]=1;imgs.push({url:s,alt:el.alt||''});}});"
                 + "    var vids=[],seenV={};document.querySelectorAll('video,video source').forEach(function(el){var s=el.src||el.getAttribute('src');if(!s)return;try{var u=new URL(s,BASE);if(u.pathname==='/api/media'&&u.searchParams.get('url'))s=u.searchParams.get('url');}catch(x){}if(!seenV[s]&&vids.length<25){seenV[s]=1;vids.push({url:s,title:document.title||''});}});"
+                + "    window.parent&&window.parent.postMessage({type:'alaghalab-loaded',url:BASE,title:document.title||BASE},'*');"
                 + "    window.parent&&window.parent.postMessage({type:'alaghalab-page-meta',url:BASE,title:document.title||BASE,images:imgs,videos:vids},'*');"
+                + "    var host='';try{host=new URL(BASE).hostname;}catch(x){}"
+                + "    var bodyTxt=((document.body&&document.body.innerText)||'').toLowerCase();"
+                + "    if(host&&(/disable your ad\\s?blocker|turn off ad\\s?block|detected an ad\\s?blocker|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات/.test(bodyTxt))){"
+                + "      window.parent&&window.parent.postMessage({type:'alaghalab-adblock-detected',host:host},'*');"
+                + "    }"
                 + "  }catch(e){}"
                 + "}"
                 + "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',collectMeta);else collectMeta();"
@@ -863,24 +1459,66 @@ public class MainActivity extends BridgeActivity {
                 + "})();</script>";
         }
 
-        private String buildFallbackPage(String url, String reason) {
+        private String[] classifyNetworkError(Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            if (e instanceof java.net.UnknownHostException) {
+                return new String[]{
+                    "dns_error",
+                    "تعذر ترجمة اسم النطاق (DNS)",
+                    "فشل الوصول إلى عنوان الخادم. تحقّق من الاتصال أو فعّل DNS-over-HTTPS من إعدادات الشبكة. (" + msg + ")"
+                };
+            }
+            if (e instanceof java.net.SocketTimeoutException) {
+                return new String[]{
+                    "timeout",
+                    "انتهت مهلة الاتصال بالخادم",
+                    "استغرق الموقع وقتاً أطول من الحد المسموح (7 ثوانٍ). يمكنك إعادة المحاولة أو التبديل لمحرك بحث بديل. (" + msg + ")"
+                };
+            }
+            if (e instanceof javax.net.ssl.SSLException) {
+                return new String[]{
+                    "ssl_error",
+                    "مشكلة في شهادة الأمان المشفر (TLS/SSL)",
+                    "تعذر إنشاء قناة HTTPS موثوقة مع هذا النطاق. (" + msg + ")"
+                };
+            }
+            return new String[]{
+                "network_error",
+                "تعذر الاتصال الشبكي بالموقع",
+                "تعذر فتح اتصال مباشر بالخادم: " + msg
+            };
+        }
+
+        private String buildFallbackPage(String url, String kind, String title, String reason, boolean darkMode) {
             String host = url;
             try {
                 host = new URL(url).getHost();
             } catch (Exception ignored) {
             }
-            String bingSearch = getProxyBase() + "/api/browse?url=" + urlEncode("https://www.bing.com/search?q=" + urlEncode(host) + "&adlt=off") + "&unlock=1&dark=1";
-            String wikiSearch = getProxyBase() + "/api/browse?url=" + urlEncode("https://ar.wikipedia.org/w/index.php?search=" + urlEncode(host)) + "&unlock=1&dark=1";
-            String retryUrl = getProxyBase() + "/api/browse?url=" + urlEncode(url) + "&unlock=1&dark=1";
+            String darkFlag = darkMode ? "1" : "0";
+            String bingSearch = getProxyBase() + "/api/browse?url=" + urlEncode("https://www.bing.com/search?q=" + urlEncode(host) + "&adlt=off") + "&unlock=1&dark=" + darkFlag;
+            String wikiSearch = getProxyBase() + "/api/browse?url=" + urlEncode("https://ar.wikipedia.org/w/index.php?search=" + urlEncode(host)) + "&unlock=1&dark=" + darkFlag;
+            String retryUrl = getProxyBase() + "/api/browse?url=" + urlEncode(url) + "&unlock=1&dark=" + darkFlag;
+
+            String badgeColor = "http_not_found".equals(kind) ? "#f59e0b"
+                : ("dns_error".equals(kind) || "timeout".equals(kind)) ? "#0284c7"
+                : "#ef4444";
+            String bg = darkMode ? "#090d16" : "#ffffff";
+            String cardBg = darkMode ? "#0f172a" : "#f8f9fa";
+            String border = darkMode ? "#1e293b" : "#e8eaed";
+            String fg = darkMode ? "#e2e8f0" : "#111111";
+            String muted = darkMode ? "#94a3b8" : "#5f6368";
+
             return "<!doctype html><html dir='rtl' lang='ar'><head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/>"
-                + "<style>body{background:#090d16;color:#e2e8f0;font-family:system-ui,sans-serif;padding:24px;margin:0}a{display:inline-block;padding:10px 16px;border-radius:10px;background:#0284c7;color:#fff;text-decoration:none;margin:6px;font-weight:bold}</style>"
-                + "</head><body><div style='max-width:560px;margin:40px auto;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:20px'>"
-                + "<h3 style='margin-top:0;color:#38bdf8'>بوابة التصفح المحلي — Alaghalab</h3>"
-                + "<p style='color:#94a3b8;font-size:14px'>" + escapeHtml(reason) + "</p>"
-                + "<p style='font-size:12px;color:#64748b;word-break:break-all' dir='ltr'>" + escapeHtml(url) + "</p>"
-                + "<div><a href='" + retryUrl + "'>إعادة المحاولة</a>"
+                + "<style>body{background:" + bg + ";color:" + fg + ";font-family:system-ui,sans-serif;padding:24px;margin:0}a{display:inline-block;padding:10px 16px;border-radius:10px;background:#1a73e8;color:#fff;text-decoration:none;margin:6px 4px;font-weight:bold;font-size:13px}</style>"
+                + "</head><body><div style='max-width:560px;margin:36px auto;background:" + cardBg + ";border:1px solid " + border + ";border-radius:16px;padding:20px'>"
+                + "<span style='display:inline-block;padding:3px 10px;border-radius:999px;background:" + badgeColor + ";color:#fff;font-size:11px;font-weight:bold;margin-bottom:10px'>" + escapeHtml(kind) + "</span>"
+                + "<h3 style='margin:0 0 8px 0;color:" + fg + "'>" + escapeHtml(title) + "</h3>"
+                + "<p style='color:" + muted + ";font-size:14px;line-height:1.6'>" + escapeHtml(reason) + "</p>"
+                + "<p style='font-size:12px;color:" + muted + ";word-break:break-all' dir='ltr'>" + escapeHtml(url) + "</p>"
+                + "<div style='margin-top:12px'><a href='" + retryUrl + "'>إعادة المحاولة</a>"
                 + "<a href='" + bingSearch + "' style='background:#059669'>بحث Bing مباشر</a>"
-                + "<a href='" + wikiSearch + "' style='background:#334155'>ويكيبيديا</a></div></div></body></html>";
+                + "<a href='" + wikiSearch + "' style='background:#475569'>ويكيبيديا</a></div></div></body></html>";
         }
 
         private static class UpstreamResult {
@@ -901,7 +1539,7 @@ public class MainActivity extends BridgeActivity {
         }
 
         private HttpURLConnection openFollowedConnection(String urlStr, String method, Map<String, String> headers, byte[] body, int timeoutMs, int maxRedirects) throws IOException {
-            String currentUrl = urlStr;
+            String currentUrl = unwrapConsentRedirect(urlStr);
             for (int i = 0; i <= maxRedirects; i++) {
                 URL url = new URL(currentUrl);
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -909,9 +1547,17 @@ public class MainActivity extends BridgeActivity {
                 conn.setConnectTimeout(timeoutMs);
                 conn.setReadTimeout(timeoutMs);
                 conn.setRequestMethod(method);
+                boolean hasExplicitCookie = false;
                 if (headers != null) {
                     for (Map.Entry<String, String> entry : headers.entrySet()) {
                         conn.setRequestProperty(entry.getKey(), entry.getValue());
+                        if ("cookie".equalsIgnoreCase(entry.getKey())) hasExplicitCookie = true;
+                    }
+                }
+                if (!hasExplicitCookie) {
+                    String jarCookie = buildCookieHeaderForUrl(currentUrl, true);
+                    if (jarCookie != null && !jarCookie.isEmpty()) {
+                        conn.setRequestProperty("Cookie", jarCookie);
                     }
                 }
                 if (body != null && body.length > 0 && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
@@ -921,17 +1567,23 @@ public class MainActivity extends BridgeActivity {
                     }
                 }
                 int code = conn.getResponseCode();
+                storeSetCookieHeaders(url, conn);
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");
                     conn.disconnect();
                     if (loc == null || loc.isEmpty()) {
                         return conn;
                     }
-                    currentUrl = resolveUrl(currentUrl, loc);
+                    String nextResolved = unwrapConsentRedirect(resolveUrl(currentUrl, loc));
+                    if (!nextResolved.equals(currentUrl)) {
+                        currentUrl = nextResolved;
+                    } else {
+                        currentUrl = resolveUrl(currentUrl, loc);
+                    }
                     if (isLoopbackHost(currentUrl)) {
                         throw new IOException("Blocked redirect to loopback");
                     }
-                    if (code == 303) {
+                    if (code == 301 || code == 302 || code == 303) {
                         method = "GET";
                         body = null;
                     }

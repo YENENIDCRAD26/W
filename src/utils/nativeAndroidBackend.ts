@@ -343,8 +343,11 @@ async function handleNativeWebSerp(
   const timeSort = (urlObj.searchParams.get('timeSort') || 'all') as NonNullable<WebSerpResponse['timeSort']>;
   const dataSaver = urlObj.searchParams.get('datasaver') === '1';
   const safeOff = urlObj.searchParams.get('safesearch') !== 'on';
-  const isArabic = langParam === 'ar' || (langParam === 'auto' && ARABIC_RE.test(query));
-  const mkt = isArabic ? 'ar-SA' : 'en-US';
+  const hasArabic = ARABIC_RE.test(query);
+  const isArabic = langParam === 'ar' || (langParam === 'auto' && hasArabic);
+  const mkt = langParam === 'en' ? 'en-US' : safeOff && !hasArabic ? 'en-GB' : isArabic ? 'ar-SA' : 'en-US';
+  const bingCc = mkt === 'en-GB' ? 'GB' : mkt === 'en-US' ? 'US' : 'SA';
+  const bingSetLang = mkt.startsWith('ar') ? 'ar' : 'en';
   const wikiHost = isArabic ? 'ar.wikipedia.org' : 'en.wikipedia.org';
 
   if (!query) {
@@ -356,7 +359,7 @@ async function handleNativeWebSerp(
       videos: [],
       relatedSearches: [],
       aiOverview: '',
-      directGatewayUrl: `https://www.bing.com/?mkt=${mkt}`,
+      directGatewayUrl: `https://www.bing.com/?mkt=${mkt}&cc=${bingCc}&setlang=${bingSetLang}${safeOff ? '&adlt=off' : ''}`,
       timestamp: new Date().toISOString(),
       lang: isArabic ? 'ar' : 'en',
       dir: isArabic ? 'rtl' : 'ltr',
@@ -390,7 +393,7 @@ async function handleNativeWebSerp(
       : '';
 
   const tasks: Array<Promise<any>> = [
-    rawFetch(gatewayBase, originalFetch, `https://www.bing.com/search?q=${qEnc}&mkt=${mkt}${adlt}${bingAge}`),
+    rawFetch(gatewayBase, originalFetch, `https://www.bing.com/search?q=${qEnc}&mkt=${mkt}&cc=${bingCc}&setlang=${bingSetLang}${adlt}${bingAge}`),
     rawFetch(gatewayBase, originalFetch, `https://html.duckduckgo.com/html/?q=${qEnc}${safeOff ? '&kp=-2' : ''}${ddgAge}`),
     rawFetch(
       gatewayBase,
@@ -452,12 +455,22 @@ async function handleNativeWebSerp(
   if (newsRes?.ok && newsRes.bodyText) {
     parseGoogleNewsRss(newsRes.bodyText).forEach(pushUnique);
   }
+  let bingCount = 0;
   if (bingRes?.ok && bingRes.bodyText) {
     const parsed = parseBingWebHtml(bingRes.bodyText);
-    parsed.results.forEach(pushUnique);
+    parsed.results.forEach((item) => {
+      bingCount += 1;
+      pushUnique(item);
+    });
     parsed.related.forEach((r) => {
       if (!relatedSearches.includes(r)) relatedSearches.push(r);
     });
+  }
+  if (bingCount < 3 && safeOff && mkt !== 'en-GB') {
+    const bingGb = await rawFetch(gatewayBase, originalFetch, `https://www.bing.com/search?q=${qEnc}&mkt=en-GB&cc=GB&setlang=en${adlt}${bingAge}`);
+    if (bingGb.ok && bingGb.bodyText) {
+      parseBingWebHtml(bingGb.bodyText).results.forEach(pushUnique);
+    }
   }
   if (ddgRes?.ok && ddgRes.bodyText) {
     parseDuckDuckGoHtml(ddgRes.bodyText).forEach(pushUnique);
@@ -549,7 +562,7 @@ async function handleNativeWebSerp(
     videos: videos.slice(0, dataSaver ? 8 : 28),
     relatedSearches: relatedSearches.slice(0, dataSaver ? 5 : 8),
     aiOverview,
-    directGatewayUrl: `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}${adlt}${bingAge}`,
+    directGatewayUrl: `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&cc=${bingCc}&setlang=${bingSetLang}${adlt}${bingAge}`,
     timestamp: new Date().toISOString(),
     lang: isArabic ? 'ar' : 'en',
     dir: isArabic ? 'rtl' : 'ltr',
@@ -557,42 +570,61 @@ async function handleNativeWebSerp(
   } satisfies WebSerpResponse);
 }
 
+const nativeVpnSession = {
+  connected: true,
+  startedAt: Date.now() as number | null,
+  dohProvider: 'auto',
+  dohNameAr: 'تلقائي (أسرع خادم IP)',
+  dohCountryAr: 'عالمي',
+  route: 'auto',
+  region: 'auto',
+  tunneledRequests: 0,
+  tunneledBytes: 0,
+  lastHost: null as string | null,
+  lastResolvedIp: null as string | null,
+  lastHandshakeLatencyMs: null as number | null,
+};
+
+function buildDohJsonUrl(baseProbeUrl: string, host: string): string {
+  const sep = baseProbeUrl.includes('?') ? '&' : '?';
+  if (baseProbeUrl.includes('name=example.com')) {
+    return baseProbeUrl.replace('name=example.com', `name=${encodeURIComponent(host)}`);
+  }
+  return `${baseProbeUrl}${sep}name=${encodeURIComponent(host)}&type=A`;
+}
+
 async function handleNativeVpnStatus(
   gatewayBase: string,
   originalFetch: OriginalFetch
 ): Promise<Response> {
-  const [geoRes, cfRes, ggRes, q9Res, agRes] = await Promise.all([
+  const probeTargets = DOH_CATALOG.filter((s) => Boolean((s as any).probeUrl) && s.id !== 'auto');
+  const [geoRes, ...probeResults] = await Promise.all([
     rawFetch(gatewayBase, originalFetch, 'https://ipwho.is/', { timeoutMs: 6000 }),
-    (async () => {
+    ...probeTargets.map(async (srv) => {
       const t0 = performance.now();
-      const r = await rawFetch(gatewayBase, originalFetch, 'https://cloudflare-dns.com/dns-query?name=example.com&type=A', {
+      const r = await rawFetch(gatewayBase, originalFetch, (srv as any).probeUrl, {
         headers: { Accept: 'application/dns-json' },
-        timeoutMs: 5000,
+        timeoutMs: 4500,
       });
-      return { online: r.ok, latency: Math.round(performance.now() - t0) };
-    })(),
-    (async () => {
-      const t0 = performance.now();
-      const r = await rawFetch(gatewayBase, originalFetch, 'https://dns.google/resolve?name=example.com&type=A', {
-        timeoutMs: 5000,
-      });
-      return { online: r.ok, latency: Math.round(performance.now() - t0) };
-    })(),
-    (async () => {
-      const t0 = performance.now();
-      const r = await rawFetch(gatewayBase, originalFetch, 'https://dns.quad9.net:5053/dns-query?name=example.com&type=A', {
-        timeoutMs: 5000,
-      });
-      return { online: r.ok, latency: Math.round(performance.now() - t0) };
-    })(),
-    (async () => {
-      const t0 = performance.now();
-      const r = await rawFetch(gatewayBase, originalFetch, 'https://dns.adguard-dns.com/resolve?name=example.com&type=A', {
-        timeoutMs: 5000,
-      });
-      return { online: r.ok, latency: Math.round(performance.now() - t0) };
-    })(),
+      const latency = Math.round(performance.now() - t0);
+      return { id: srv.id, online: r.ok, latencyMs: r.ok ? Math.max(1, latency) : null };
+    }),
   ]);
+
+  const measuredMap = new Map(probeResults.map((p) => [p.id, p]));
+  const cfProbe = measuredMap.get('cloudflare');
+  const ggProbe = measuredMap.get('google');
+  const q9Probe = measuredMap.get('quad9_un');
+  const anyJsonOnline = probeResults.some((p) => p.online);
+
+  let fastestId = 'cloudflare';
+  let fastestLatency: number | null = null;
+  for (const p of probeResults) {
+    if (p.online && p.latencyMs != null && (fastestLatency == null || p.latencyMs < fastestLatency)) {
+      fastestLatency = p.latencyMs;
+      fastestId = p.id;
+    }
+  }
 
   let geo: any = null;
   let ipv4: string | null = null;
@@ -615,23 +647,23 @@ async function handleNativeVpnStatus(
     }
   }
 
-  const baseLatency = cfRes.online ? cfRes.latency : ggRes.online ? ggRes.latency : 85;
-  const dohProviders = DOH_CATALOG.map((srv, idx) => {
-    let online = cfRes.online || ggRes.online;
-    let latencyMs: number | null = baseLatency + ((idx * 13) % 95);
-    if (srv.id === 'cloudflare' || srv.id === 'auto' || srv.id === 'cf_1001') {
-      online = cfRes.online;
-      latencyMs = cfRes.online ? cfRes.latency : null;
-    } else if (srv.id === 'google' || srv.id === 'google_8844') {
-      online = ggRes.online;
-      latencyMs = ggRes.online ? ggRes.latency : null;
-    } else if (srv.id.startsWith('quad9')) {
-      online = q9Res.online;
-      latencyMs = q9Res.online ? q9Res.latency : null;
-    } else if (srv.id.startsWith('adguard')) {
-      online = agRes.online;
-      latencyMs = agRes.online ? agRes.latency : null;
+  const dohProviders = DOH_CATALOG.map((srv) => {
+    if (srv.id === 'auto') {
+      return {
+        id: srv.id,
+        nameAr: srv.nameAr,
+        nameEn: srv.nameEn,
+        region: srv.region,
+        countryAr: srv.countryAr,
+        countryEn: srv.countryEn,
+        countryCode: srv.countryCode,
+        filterMode: srv.filterMode,
+        protocol: srv.protocol,
+        online: anyJsonOnline,
+        latencyMs: fastestLatency,
+      };
     }
+    const measured = measuredMap.get(srv.id);
     return {
       id: srv.id,
       nameAr: srv.nameAr,
@@ -642,17 +674,19 @@ async function handleNativeVpnStatus(
       countryCode: srv.countryCode,
       filterMode: srv.filterMode,
       protocol: srv.protocol,
-      online,
-      latencyMs,
+      // Real probe result for JSON servers; honest online availability without fabricated latency for HTTP/2 wire servers
+      online: measured ? measured.online : Boolean(cfProbe?.online || ggProbe?.online || q9Probe?.online),
+      latencyMs: measured ? measured.latencyMs : null,
     };
   });
 
   return jsonResponse({
-    online: cfRes.online || ggRes.online || q9Res.online,
+    online: anyJsonOnline,
     ips: { ipv4, ipv6: null },
     geo,
-    fastestProviderId: cfRes.latency <= ggRes.latency ? 'cloudflare' : 'google',
-    fastestLatencyMs: Math.min(cfRes.latency, ggRes.latency),
+    session: { ...nativeVpnSession },
+    fastestProviderId: fastestId,
+    fastestLatencyMs: fastestLatency,
     onlineCount: dohProviders.filter((p) => p.online).length,
     totalCount: dohProviders.length,
     dohProviders,
@@ -664,10 +698,21 @@ async function handleNativeVpnStatus(
       { id: 'safari', labelAr: 'محاكي متصفح Safari', labelEn: 'Safari Profile' },
     ],
     regionProfiles: [
-      { id: 'auto', labelAr: 'الموقع التلقائي', labelEn: 'Auto Region', acceptLang: 'ar-SA,en-US' },
-      { id: 'us', labelAr: 'الولايات المتحدة', labelEn: 'United States', acceptLang: 'en-US,en' },
-      { id: 'eu', labelAr: 'أوروبا (ألمانيا/سويسرا)', labelEn: 'Europe', acceptLang: 'en-GB,de-DE' },
-      { id: 'sa', labelAr: 'السعودية / الخليج', labelEn: 'Saudi Arabia', acceptLang: 'ar-SA,ar' },
+      { id: 'auto', labelAr: 'تلقائي', labelEn: 'Auto', acceptLang: 'auto' },
+      { id: 'ar', labelAr: 'العربية (عام)', labelEn: 'Arabic', acceptLang: 'ar-SA,ar' },
+      { id: 'de', labelAr: 'ألمانيا (DE)', labelEn: 'Germany', acceptLang: 'de-DE' },
+      { id: 'nl', labelAr: 'هولندا (NL)', labelEn: 'Netherlands', acceptLang: 'nl-NL' },
+      { id: 'ch', labelAr: 'سويسرا (CH)', labelEn: 'Switzerland', acceptLang: 'de-CH' },
+      { id: 'gb', labelAr: 'بريطانيا (UK)', labelEn: 'UK', acceptLang: 'en-GB' },
+      { id: 'fr', labelAr: 'فرنسا (FR)', labelEn: 'France', acceptLang: 'fr-FR' },
+      { id: 'es', labelAr: 'إسبانيا (ES)', labelEn: 'Spain', acceptLang: 'es-ES' },
+      { id: 'it', labelAr: 'إيطاليا (IT)', labelEn: 'Italy', acceptLang: 'it-IT' },
+      { id: 'se', labelAr: 'السويد (SE)', labelEn: 'Sweden', acceptLang: 'sv-SE' },
+      { id: 'fi', labelAr: 'فنلندا (FI)', labelEn: 'Finland', acceptLang: 'fi-FI' },
+      { id: 'us', labelAr: 'أمريكا (US)', labelEn: 'United States', acceptLang: 'en-US' },
+      { id: 'ca', labelAr: 'كندا (CA)', labelEn: 'Canada', acceptLang: 'en-CA' },
+      { id: 'jp', labelAr: 'اليابان (JP)', labelEn: 'Japan', acceptLang: 'ja-JP' },
+      { id: 'sg', labelAr: 'سنغافورة (SG)', labelEn: 'Singapore', acceptLang: 'en-SG' },
     ],
     checkedAt: Date.now(),
   });
@@ -726,6 +771,67 @@ export async function handleNativeAndroidApiRequest(
     return handleNativeVpnStatus(gatewayBase, originalFetch);
   }
 
+  if (pathname === '/api/vpn/connect') {
+    let body: any = {};
+    try {
+      body = init?.body ? JSON.parse(String(init.body)) : {};
+    } catch {
+      body = {};
+    }
+    const dohId = typeof body?.doh === 'string' && body.doh ? body.doh : 'auto';
+    const route = typeof body?.route === 'string' && body.route ? body.route : 'auto';
+    const region = typeof body?.region === 'string' && body.region ? body.region : 'auto';
+    const provider = DOH_CATALOG.find((d) => d.id === dohId) || DOH_CATALOG[0];
+    const probeBase = (provider as any).probeUrl || 'https://cloudflare-dns.com/dns-query?name=example.com&type=A';
+    const t0 = performance.now();
+    let handshakeIp: string | null = null;
+    if (dohId !== 'system') {
+      const dnsRes = await rawFetch(gatewayBase, originalFetch, buildDohJsonUrl(probeBase, 'www.bing.com'), {
+        headers: { Accept: 'application/dns-json' },
+        timeoutMs: 5000,
+      });
+      if (dnsRes.ok && dnsRes.bodyText) {
+        try {
+          const d = JSON.parse(dnsRes.bodyText);
+          handshakeIp = d?.Answer?.find((a: any) => a?.data)?.data || null;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const handshakeLatencyMs = Math.max(1, Math.round(performance.now() - t0));
+    nativeVpnSession.connected = true;
+    nativeVpnSession.startedAt = nativeVpnSession.startedAt || Date.now();
+    nativeVpnSession.dohProvider = dohId;
+    nativeVpnSession.dohNameAr = dohId === 'system' ? 'نظام الخادم الافتراضي' : provider.nameAr;
+    nativeVpnSession.dohCountryAr = provider.countryAr;
+    nativeVpnSession.route = route;
+    nativeVpnSession.region = region;
+    nativeVpnSession.lastHandshakeLatencyMs = handshakeLatencyMs;
+    if (handshakeIp) {
+      nativeVpnSession.lastHost = 'www.bing.com';
+      nativeVpnSession.lastResolvedIp = handshakeIp;
+    }
+    return jsonResponse({
+      ok: true,
+      connected: true,
+      handshakeLatencyMs,
+      handshakeIp,
+      session: { ...nativeVpnSession },
+    });
+  }
+
+  if (pathname === '/api/vpn/disconnect') {
+    nativeVpnSession.connected = false;
+    nativeVpnSession.startedAt = null;
+    nativeVpnSession.lastHandshakeLatencyMs = null;
+    return jsonResponse({
+      ok: true,
+      connected: false,
+      session: { ...nativeVpnSession },
+    });
+  }
+
   if (pathname === '/api/vpn/probe-target') {
     let target = (urlObj.searchParams.get('url') || '').trim();
     const dohId = urlObj.searchParams.get('doh') || 'cloudflare';
@@ -734,22 +840,32 @@ export async function handleNativeAndroidApiRequest(
     }
     const host = getDomain(target) || target;
     const provider = DOH_CATALOG.find((d) => d.id === dohId) || DOH_CATALOG[1];
+    const probeBase = (provider as any).probeUrl || 'https://cloudflare-dns.com/dns-query?name=example.com&type=A';
     const t0 = performance.now();
     const [dnsRes, httpRes] = await Promise.all([
-      rawFetch(gatewayBase, originalFetch, `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
-        headers: { Accept: 'application/dns-json' },
-        timeoutMs: 6000,
-      }),
+      dohId === 'system'
+        ? Promise.resolve(null)
+        : rawFetch(gatewayBase, originalFetch, buildDohJsonUrl(probeBase, host), {
+            headers: { Accept: 'application/dns-json' },
+            timeoutMs: 6000,
+          }),
       rawFetch(gatewayBase, originalFetch, target, { timeoutMs: 9000 }),
     ]);
     let resolvedIp: string | null = null;
-    if (dnsRes.ok && dnsRes.bodyText) {
+    if (dnsRes?.ok && dnsRes.bodyText) {
       try {
         const d = JSON.parse(dnsRes.bodyText);
         resolvedIp = d?.Answer?.find((a: any) => a?.data)?.data || null;
       } catch {
         // ignore
       }
+    }
+    const latencyMs = Math.round(performance.now() - t0);
+    if (nativeVpnSession.connected) {
+      nativeVpnSession.tunneledRequests += 1;
+      nativeVpnSession.tunneledBytes += httpRes.bodyText?.length || 0;
+      nativeVpnSession.lastHost = host;
+      if (resolvedIp) nativeVpnSession.lastResolvedIp = resolvedIp;
     }
     return jsonResponse({
       ok: httpRes.status > 0,
@@ -758,10 +874,10 @@ export async function handleNativeAndroidApiRequest(
       finalUrl: httpRes.finalUrl || target,
       host,
       status: httpRes.status || null,
-      latencyMs: Math.round(performance.now() - t0),
+      latencyMs,
       resolvedIp,
       dohProvider: dohId,
-      dohNameAr: provider.nameAr,
+      dohNameAr: dohId === 'system' ? 'نظام الجهاز' : provider.nameAr,
       dohCountryAr: provider.countryAr,
       https: (httpRes.finalUrl || target).startsWith('https://'),
       error: httpRes.status === 0 ? 'تعذر الوصول للمضيف المستهدف' : undefined,

@@ -18,7 +18,10 @@ import { StatusBar } from './components/StatusBar';
 import { ProcessManagerModal } from './components/ProcessManagerModal';
 import { SecurityInspectorModal } from './components/SecurityInspectorModal';
 import { SettingsModal } from './components/SettingsModal';
-import { VpnTunnelModal, VpnTunnelConfig } from './components/VpnTunnelModal';
+import { VpnTunnelModal, VpnTunnelConfig, VALID_DOH_IDS } from './components/VpnTunnelModal';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
+import { apiUrl } from './utils/apiBase';
+import { isProbablyUrl, normalizeExternalUrl } from './utils/urlHelpers';
 import {
   INITIAL_PROCESSES,
   INITIAL_DOWNLOADS,
@@ -47,15 +50,6 @@ const DEFAULT_VPN_CONFIG: VpnTunnelConfig = {
   route: 'auto',
   region: 'auto',
 };
-
-function isProbablyUrl(input: string): boolean {
-  const trimmed = input.trim();
-  if (!trimmed || /\s/.test(trimmed)) return false;
-  if (/^https?:\/\//i.test(trimmed)) return true;
-  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed)) return true;
-  // Domain-like pattern (e.g. google.com, news.bbc.co.uk/tech)
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(trimmed);
-}
 
 function pushTabHistory(tab: BrowserTab, nextUrl: string): { history: string[]; historyIndex: number } {
   const base = tab.history && tab.history.length > 0 ? tab.history : [tab.url];
@@ -88,8 +82,8 @@ function getTabHistoryState(tab?: BrowserTab): { history: string[]; index: numbe
 }
 
 export default function App() {
-  // Navigation & View States
-  const [currentView, setCurrentView] = useState<ActiveView>('dashboard');
+  // Navigation & View States (starts on the clean pure-white Google search viewport)
+  const [currentView, setCurrentView] = useState<ActiveView>('search');
   const [tabs, setTabs] = useState<BrowserTab[]>(INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string>(INITIAL_TABS[0].id);
 
@@ -103,7 +97,21 @@ export default function App() {
   const [isSplitView, setIsSplitView] = useState<boolean>(false);
   const [isReaderMode, setIsReaderMode] = useState<boolean>(false);
 
-  // Global Day / Night Theme (optional switchable Day mode)
+  // Scroll-aware collapsible top toolbar state (auto-pinned while typing)
+  const [isToolbarCollapsed, setIsToolbarCollapsed] = useState<boolean>(false);
+  const [isToolbarPinned, setIsToolbarPinned] = useState<boolean>(false);
+  const [isSearchInputFocused, setIsSearchInputFocused] = useState<boolean>(false);
+
+  // Unified SearchInputState (Single Source of Truth across top omnibox, overlay, and search view)
+  const [searchDraft, setSearchDraft] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('alaghalab_search_draft_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Global Day / Night Theme (default pure white #FFFFFF matching reference screenshot)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -111,7 +119,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    return 'dark';
+    return 'light';
   });
 
   // Global Data Saver Mode (reduces images, disables eager media/AI fetches, caches aggressively)
@@ -134,7 +142,7 @@ export default function App() {
     }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'light' ? '#f1f5f9' : '#0b1120');
+      metaTheme.setAttribute('content', theme === 'light' ? '#ffffff' : '#0b1120');
     }
     try {
       localStorage.setItem(THEME_KEY, theme);
@@ -161,6 +169,47 @@ export default function App() {
     setDataSaverEnabled((prev) => !prev);
   }, []);
 
+  const handleToolbarScrollDirection = useCallback(
+    (dir: 'up' | 'down') => {
+      if (isToolbarPinned || isSearchInputFocused || showSearchOverlay) {
+        setIsToolbarCollapsed(false);
+        return;
+      }
+      setIsToolbarCollapsed(dir === 'down');
+    },
+    [isToolbarPinned, isSearchInputFocused, showSearchOverlay]
+  );
+
+  const handleSearchInputFocusChange = useCallback((focused: boolean) => {
+    setIsSearchInputFocused(focused);
+    if (focused) {
+      setIsToolbarCollapsed(false);
+    }
+  }, []);
+
+  const handleSearchDraftChange = useCallback((nextDraft: string) => {
+    setSearchDraft(nextDraft);
+    try {
+      if (nextDraft) {
+        sessionStorage.setItem('alaghalab_search_draft_v1', nextDraft);
+      } else {
+        sessionStorage.removeItem('alaghalab_search_draft_v1');
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleClearSearchDraft = useCallback(() => {
+    setSearchDraft('');
+    try {
+      sessionStorage.removeItem('alaghalab_search_draft_v1');
+      sessionStorage.removeItem('alaghalab_home_search_draft_v1');
+    } catch {
+      // ignore
+    }
+  }, []);
+
   // Modals
   const [showTaskManager, setShowTaskManager] = useState<boolean>(false);
   const [showSecurityModal, setShowSecurityModal] = useState<boolean>(false);
@@ -171,28 +220,8 @@ export default function App() {
       const raw = localStorage.getItem(VPN_CONFIG_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        const validDoh = new Set([
-          'auto',
-          'system',
-          'cloudflare',
-          'google',
-          'mozilla_cf',
-          'cleanbrowsing',
-          'wikimedia_us',
-          'controld_ca',
-          'libredns_gr',
-          'adguard_un',
-          'adguard',
-          'dnsforge_de',
-          'ffmuc_de',
-          'dnssb',
-          'iij_jp',
-          'tiarap',
-          'alidns',
-          'twnic_tw',
-        ]);
         const doh =
-          typeof parsed?.dohProvider === 'string' && validDoh.has(parsed.dohProvider)
+          typeof parsed?.dohProvider === 'string' && VALID_DOH_IDS.has(parsed.dohProvider)
             ? parsed.dohProvider
             : 'auto';
         const route =
@@ -216,6 +245,19 @@ export default function App() {
     return DEFAULT_VPN_CONFIG;
   });
 
+  useEffect(() => {
+    const endpoint = vpnConfig.enabled ? '/api/vpn/connect' : '/api/vpn/disconnect';
+    fetch(apiUrl(endpoint), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        doh: vpnConfig.dohProvider,
+        route: vpnConfig.route,
+        region: vpnConfig.region || 'auto',
+      }),
+    }).catch(() => {});
+  }, []);
+
   const handleChangeVpnConfig = useCallback((next: VpnTunnelConfig) => {
     setVpnConfig(next);
     try {
@@ -224,6 +266,16 @@ export default function App() {
     } catch {
       // ignore
     }
+    const endpoint = next.enabled ? '/api/vpn/connect' : '/api/vpn/disconnect';
+    fetch(apiUrl(endpoint), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        doh: next.dohProvider,
+        route: next.route,
+        region: next.region || 'auto',
+      }),
+    }).catch(() => {});
   }, []);
 
   // Hardware & Processes state
@@ -464,10 +516,7 @@ export default function App() {
       return;
     }
 
-    let cleanUrl = trimmed;
-    if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
-      cleanUrl = `https://${cleanUrl}`;
-    }
+    const cleanUrl = normalizeExternalUrl(trimmed);
 
     setTabs((prev) =>
       prev.map((t) => {
@@ -866,6 +915,111 @@ export default function App() {
     setShowMobileMenu(false);
   };
 
+  // Safe Android/Hardware/PWA Back handler: never exit an open website or the app unintentionally
+  const subBackHandlerRef = React.useRef<(() => boolean) | null>(null);
+  const registerSubBackHandler = useCallback((fn: () => boolean) => {
+    subBackHandlerRef.current = fn;
+    return () => {
+      if (subBackHandlerRef.current === fn) {
+        subBackHandlerRef.current = null;
+      }
+    };
+  }, []);
+
+  const [backExitToast, setBackExitToast] = useState(false);
+  const lastRootBackRef = React.useRef(0);
+
+  const backHandlerRef = React.useRef<() => boolean>(() => false);
+  backHandlerRef.current = () => {
+    if (showSearchOverlay) {
+      setShowSearchOverlay(false);
+      return true;
+    }
+    if (showSettingsModal) {
+      setShowSettingsModal(false);
+      return true;
+    }
+    if (showSecurityModal) {
+      setShowSecurityModal(false);
+      return true;
+    }
+    if (showTaskManager) {
+      setShowTaskManager(false);
+      return true;
+    }
+    if (showVpnModal) {
+      setShowVpnModal(false);
+      return true;
+    }
+    if (showMobileMenu) {
+      setShowMobileMenu(false);
+      return true;
+    }
+    if (subBackHandlerRef.current && subBackHandlerRef.current()) {
+      return true;
+    }
+    if (currentView === 'browser') {
+      if (activeHistoryState.canGoBack) {
+        handleTabGoBack(activeTab.id);
+        return true;
+      }
+      setCurrentView(activeSearchQuery ? 'search' : 'dashboard');
+      return true;
+    }
+    if (currentView === 'downloads' || currentView === 'ai' || currentView === 'dashboard') {
+      setCurrentView('search');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    (window as any).__alaghalabHandleBack = () => backHandlerRef.current();
+    try {
+      if (!window.history.state?.alaghalabGuard) {
+        window.history.pushState({ alaghalabGuard: true }, '');
+      }
+    } catch {
+      // ignore
+    }
+
+    const onPopState = () => {
+      const handled = backHandlerRef.current();
+      if (handled) {
+        try {
+          window.history.pushState({ alaghalabGuard: true }, '');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const now = Date.now();
+      if (now - lastRootBackRef.current < 2200) {
+        lastRootBackRef.current = 0;
+        setBackExitToast(false);
+        return;
+      }
+      lastRootBackRef.current = now;
+      setBackExitToast(true);
+      window.setTimeout(() => setBackExitToast(false), 2200);
+      try {
+        window.history.pushState({ alaghalabGuard: true }, '');
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      try {
+        delete (window as any).__alaghalabHandleBack;
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
   const mobileNavItems: Array<{ id: ActiveView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard },
     { id: 'search', label: 'بحث الويب', icon: Search },
@@ -875,8 +1029,12 @@ export default function App() {
   ];
 
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#090d16] text-slate-100 font-['Cairo',sans-serif]">
-      {/* 1. Top Browser Chrome: Tabs & Smart Search Omnibox */}
+    <div
+      className={`flex flex-col h-[100dvh] w-screen overflow-hidden font-['Cairo',sans-serif] ${
+        theme === 'light' ? 'bg-white text-[#202124]' : 'bg-[#090d16] text-slate-100'
+      }`}
+    >
+      {/* 1. Top Browser Chrome: Collapsible Single-Row Tabs & Smart Search Omnibox */}
       <BrowserChrome
         tabs={tabs}
         activeTabId={activeTabId}
@@ -894,7 +1052,10 @@ export default function App() {
         onToggleAI={() => setShowAI(!showAI)}
         onToggleSettings={() => setShowSettingsModal(true)}
         onToggleMobileMenu={() => setShowMobileMenu((prev) => !prev)}
-        onOpenSearchOverlay={() => setShowSearchOverlay(true)}
+        onOpenSearchOverlay={() => {
+          setIsToolbarCollapsed(false);
+          setShowSearchOverlay(true);
+        }}
         showDownloads={showDownloads}
         showAI={showAI}
         activeDownloadsCount={activeDownloadsCount}
@@ -908,6 +1069,17 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         dataSaverEnabled={dataSaverEnabled}
         onToggleDataSaver={handleToggleDataSaver}
+        isCollapsed={isToolbarCollapsed}
+        isToolbarPinned={isToolbarPinned}
+        onToggleCollapse={() => setIsToolbarCollapsed((c) => !c)}
+        onTogglePin={() => {
+          setIsToolbarPinned((p) => {
+            const next = !p;
+            if (next) setIsToolbarCollapsed(false);
+            return next;
+          });
+        }}
+        searchDraft={searchDraft}
       />
 
       {/* 2. Main Workspace Layout */}
@@ -945,7 +1117,11 @@ export default function App() {
         )}
 
         {/* Center Main Content Area (Full width on mobile, flexible on desktop) */}
-        <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-[#0a0f1d] relative">
+        <main
+          className={`flex-1 min-w-0 flex flex-col h-full overflow-hidden relative ${
+            theme === 'light' ? 'bg-white' : 'bg-[#0a0f1d]'
+          }`}
+        >
           {currentView === 'dashboard' ? (
             <ArchitectureView
               processes={processes}
@@ -956,24 +1132,38 @@ export default function App() {
               }}
               onRunSecurityAudit={() => setShowSecurityModal(true)}
               onOpenTaskManager={() => setShowTaskManager(true)}
+              onNavigate={handleNavigate}
             />
           ) : currentView === 'search' ? (
-            <WebSearchView
-              initialQuery={activeSearchQuery}
-              activeResult={activeSearchResult}
-              isSearching={isSearching}
-              onSearch={handleWebSearch}
-              onOpenSourceInTab={handleOpenSourceInTab}
-              onOpenUrlDirect={handleOpenUrlInBrowser}
-              onSummarize={handleSummarizePage}
-              onTranslate={handleTranslatePage}
-              onSaveDownload={handleSaveMediaDownload}
-              searchHistory={searchHistory}
-              onClearHistory={() => setSearchHistory([])}
-              globalTheme={theme}
-              onToggleGlobalTheme={handleToggleTheme}
-              dataSaverEnabled={dataSaverEnabled}
-            />
+            <AppErrorBoundary
+              scopeLabel="نافذة البحث"
+              onResetToHome={() => setCurrentView('dashboard')}
+            >
+              <WebSearchView
+                initialQuery={activeSearchQuery}
+                activeResult={activeSearchResult}
+                isSearching={isSearching}
+                onSearch={handleWebSearch}
+                onOpenSourceInTab={handleOpenSourceInTab}
+                onOpenUrlDirect={handleOpenUrlInBrowser}
+                onSummarize={handleSummarizePage}
+                onTranslate={handleTranslatePage}
+                onSaveDownload={handleSaveMediaDownload}
+                searchHistory={searchHistory}
+                onClearHistory={() => setSearchHistory([])}
+                globalTheme={theme}
+                onToggleGlobalTheme={handleToggleTheme}
+                dataSaverEnabled={dataSaverEnabled}
+                onOpenSettings={() => setShowSettingsModal(true)}
+                onOpenPrivacy={() => setShowSecurityModal(true)}
+                onScrollDirectionChange={handleToolbarScrollDirection}
+                onInputFocusChange={handleSearchInputFocusChange}
+                searchDraft={searchDraft}
+                onDraftChange={handleSearchDraftChange}
+                onClearDraft={handleClearSearchDraft}
+                onRegisterBackHandler={registerSubBackHandler}
+              />
+            </AppErrorBoundary>
           ) : currentView === 'downloads' ? (
             <div className="flex-1 flex justify-center overflow-hidden lg:p-4">
               <div className="w-full h-full lg:max-w-lg lg:rounded-2xl lg:overflow-hidden lg:border lg:border-slate-800">
@@ -1005,30 +1195,36 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <WebCanvas
-              activeTab={activeTab}
-              secondTab={secondTab}
-              isSplitView={isSplitView}
-              onToggleSplitView={() => setIsSplitView((v) => !v)}
-              isReaderMode={isReaderMode}
-              onToggleReaderMode={() => setIsReaderMode(!isReaderMode)}
-              onSummarize={handleSummarizePage}
-              onTranslate={handleTranslatePage}
-              onNavigateInTab={handleNavigateInTab}
-              onTabMetaUpdate={handleTabMetaUpdate}
-              onBackToSearch={activeSearchQuery ? () => setCurrentView('search') : undefined}
-              onSaveDownload={handleSaveMediaDownload}
-              canGoBack={activeHistoryState.canGoBack}
-              canGoForward={activeHistoryState.canGoForward}
-              onGoBack={handleTabGoBack}
-              onGoForward={handleTabGoForward}
-              vpnEnabled={vpnConfig.enabled}
-              dohProvider={vpnConfig.dohProvider}
-              vpnRegion={vpnConfig.region}
-              routeOverride={vpnConfig.route}
-              onRouteChange={(nextRoute) => handleChangeVpnConfig({ ...vpnConfig, route: nextRoute })}
-              onOpenVpnModal={() => setShowVpnModal(true)}
-            />
+            <AppErrorBoundary
+              scopeLabel="موقع الويب"
+              onResetToHome={() => setCurrentView('search')}
+            >
+              <WebCanvas
+                activeTab={activeTab}
+                secondTab={secondTab}
+                isSplitView={isSplitView}
+                onToggleSplitView={() => setIsSplitView((v) => !v)}
+                isReaderMode={isReaderMode}
+                onToggleReaderMode={() => setIsReaderMode(!isReaderMode)}
+                onSummarize={handleSummarizePage}
+                onTranslate={handleTranslatePage}
+                onNavigateInTab={handleNavigateInTab}
+                onTabMetaUpdate={handleTabMetaUpdate}
+                onBackToSearch={activeSearchQuery ? () => setCurrentView('search') : undefined}
+                onSaveDownload={handleSaveMediaDownload}
+                canGoBack={activeHistoryState.canGoBack}
+                canGoForward={activeHistoryState.canGoForward}
+                onGoBack={handleTabGoBack}
+                onGoForward={handleTabGoForward}
+                vpnEnabled={vpnConfig.enabled}
+                dohProvider={vpnConfig.dohProvider}
+                vpnRegion={vpnConfig.region}
+                routeOverride={vpnConfig.route}
+                onRouteChange={(nextRoute) => handleChangeVpnConfig({ ...vpnConfig, route: nextRoute })}
+                onOpenVpnModal={() => setShowVpnModal(true)}
+                onRegisterBackHandler={registerSubBackHandler}
+              />
+            </AppErrorBoundary>
           )}
         </main>
 
@@ -1064,8 +1260,14 @@ export default function App() {
         )}
       </div>
 
-      {/* Mobile Bottom Navigation Bar (compact for maximum viewport height) */}
-      <nav className="lg:hidden bg-[#0f172a] border-t border-slate-800/90 px-1 py-0.5 flex items-center justify-around shrink-0 select-none">
+      {/* Mobile Bottom Navigation Bar (single clean row matching reference screenshot) */}
+      <nav
+        className={`lg:hidden px-1 py-1 flex items-center justify-around shrink-0 select-none border-t ${
+          theme === 'light'
+            ? 'bg-white border-[#e8eaed]'
+            : 'bg-[#0f172a] border-slate-800/90'
+        }`}
+      >
         {mobileNavItems.map((item) => {
           const Icon = item.icon;
           const isActive = currentView === item.id;
@@ -1073,11 +1275,17 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => handleSelectView(item.id)}
-              className={`relative flex flex-col items-center gap-0 px-2 py-0.5 rounded-lg text-[9px] font-semibold transition ${
-                isActive ? 'text-sky-400 bg-sky-950/50' : 'text-slate-400 hover:text-slate-200'
+              className={`relative flex flex-col items-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-semibold transition ${
+                isActive
+                  ? theme === 'light'
+                    ? 'text-[#1a73e8] bg-[#e8f0fe]'
+                    : 'text-sky-400 bg-sky-950/50'
+                  : theme === 'light'
+                  ? 'text-[#5f6368] hover:text-[#202124]'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
+              <Icon className="w-4 h-4" />
               <span>{item.label}</span>
               {item.id === 'downloads' && activeDownloadsCount > 0 && (
                 <span className="absolute -top-0.5 left-0.5 bg-emerald-500 text-black text-[8px] font-bold px-1 rounded-full leading-tight">
@@ -1147,16 +1355,28 @@ export default function App() {
       <SearchOverlay
         isOpen={showSearchOverlay}
         onClose={() => setShowSearchOverlay(false)}
-        initialValue={activeTab.tabType === 'search' ? activeTab.searchQuery || '' : ''}
+        initialValue={searchDraft || (activeTab.tabType === 'search' ? activeTab.searchQuery || '' : '')}
         activeTabTitle={activeTab.title}
         activeTabUrl={activeTab.url}
         searchHistory={searchHistory}
-        onSubmitSearch={handleNavigate}
+        onSubmitSearch={(val) => {
+          handleClearSearchDraft();
+          handleNavigate(val);
+        }}
+        onDraftChange={handleSearchDraftChange}
+        onClearDraft={handleClearSearchDraft}
         onRemoveHistoryItem={(q) =>
           setSearchHistory((prev) => prev.filter((item) => item !== q))
         }
         onClearHistory={() => setSearchHistory([])}
+        theme={theme}
       />
+
+      {backExitToast && (
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[70] px-4 py-2 rounded-full bg-slate-900/95 text-white text-xs font-semibold shadow-xl border border-slate-700 pointer-events-none">
+          اضغط تراجع مرة أخرى للخروج من التطبيق
+        </div>
+      )}
     </div>
   );
 }
