@@ -21,6 +21,34 @@ export function normalizeExternalUrl(input: string): string {
   return `https://${trimmed}`;
 }
 
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl.trim())) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'youtu.be') {
+      const seg = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[A-Za-z0-9_-]{6,20}$/.test(seg) ? seg : null;
+    }
+    if (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com' ||
+      host === 'youtube-nocookie.com'
+    ) {
+      if (parsed.pathname === '/watch') {
+        const v = parsed.searchParams.get('v') || '';
+        return /^[A-Za-z0-9_-]{6,20}$/.test(v) ? v : null;
+      }
+      const match = parsed.pathname.match(/^\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{6,20})/);
+      if (match?.[1]) return match[1];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function readSafeSearchOff(): boolean {
   try {
     const raw = localStorage.getItem(SAFE_SEARCH_OFF_STORAGE_KEY);

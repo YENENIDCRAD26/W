@@ -19,6 +19,8 @@ import {
   BookOpen,
   Code2,
 } from 'lucide-react';
+import { getCachedSuggestions, setCachedSuggestions } from '../utils/searchCache';
+import { ImeSafeInput } from './ImeSafeInput';
 
 interface SearchOverlayProps {
   isOpen: boolean;
@@ -76,7 +78,7 @@ const QUICK_SHORTCUTS: QuickShortcut[] = [
   {
     id: 'duckduckgo',
     label: 'DuckDuckGo',
-    url: 'https://duckduckgo.com/?kp=-2',
+    url: 'https://duckduckgo.com',
     colorClass: 'bg-orange-500/20 text-orange-300 border-orange-500/40',
     icon: Search,
   },
@@ -185,6 +187,7 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
   const [isListening, setIsListening] = useState(false);
   const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [hasDomText, setHasDomText] = useState(Boolean(initialValue));
 
   const inputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -203,11 +206,13 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
       const startVal = initialValue || restoredDraft;
       setQuery(startVal);
       setDebouncedQuery(startVal);
+      setHasDomText(Boolean(startVal));
       setSuggestions([]);
       setStatusNotice(null);
       setTimeout(() => {
         const el = inputRef.current;
         if (el) {
+          if (el.value !== startVal) el.value = startVal;
           el.focus();
           const len = el.value.length;
           try {
@@ -237,7 +242,7 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
-  // 300ms Debounced Draft Persistence + Autocomplete trigger (paused during IME composition)
+  // 220ms Debounced Draft Persistence + Autocomplete trigger (paused during IME composition)
   useEffect(() => {
     if (!isOpen) return;
     const timer = setTimeout(() => {
@@ -253,12 +258,12 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
           // ignore
         }
       }
-    }, 300);
+    }, 220);
 
     return () => clearTimeout(timer);
   }, [query, isOpen, onDraftChange]);
 
-  // Live Google Autocomplete fetch keyed off debouncedQuery (zero interference with IME)
+  // Cached Live Autocomplete fetch keyed off debouncedQuery with AbortController cancellation
   useEffect(() => {
     if (!isOpen) return;
     const trimmed = debouncedQuery.trim();
@@ -268,7 +273,15 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
       return;
     }
 
+    const cached = getCachedSuggestions(trimmed);
+    if (cached) {
+      setSuggestions(cached);
+      setIsLoadingSuggestions(false);
+      return;
+    }
+
     const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 3000);
     let active = true;
     (async () => {
       setIsLoadingSuggestions(true);
@@ -278,17 +291,21 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
         });
         if (active && res.ok) {
           const data = await res.json();
-          setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+          const items = Array.isArray(data.suggestions) ? data.suggestions.slice(0, 8) : [];
+          if (items.length > 0) setCachedSuggestions(trimmed, items);
+          setSuggestions(items);
         }
       } catch {
         // ignore aborted or failed fetches
       } finally {
+        window.clearTimeout(timeoutId);
         if (active) setIsLoadingSuggestions(false);
       }
     })();
 
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [debouncedQuery, isOpen]);
@@ -326,9 +343,11 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
     isComposingRef.current = false;
     setQuery(value);
     setDebouncedQuery(value);
+    setHasDomText(Boolean(value));
     requestAnimationFrame(() => {
       const el = inputRef.current;
       if (el) {
+        if (el.value !== value) el.value = value;
         el.focus();
         try {
           el.setSelectionRange(value.length, value.length);
@@ -525,28 +544,26 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               <span className="text-[12px] font-black text-white leading-none">G</span>
             </div>
 
-            <input
-              ref={inputRef}
+            <ImeSafeInput
+              inputRef={inputRef}
               type="text"
               value={query}
+              onValueChange={(nextVal) => setQuery(nextVal)}
+              onPresenceChange={(hasText) => setHasDomText(hasText)}
               onCompositionStart={() => {
                 isComposingRef.current = true;
               }}
-              onCompositionEnd={(e) => {
+              onCompositionEnd={() => {
                 isComposingRef.current = false;
-                const val = (e.currentTarget as HTMLInputElement).value;
-                setQuery(val);
               }}
-              onChange={(e) => {
-                setQuery(e.target.value);
-              }}
-              placeholder="ابحث في Google أو اكتب عنواناً..."
-              className={`flex-1 min-w-0 bg-transparent text-sm sm:text-base opacity-100 outline-none text-right ${
+              placeholder="ابحث في ⁦Google⁩ أو اكتب عنواناً..."
+              className={`bidi-safe flex-1 min-w-0 bg-transparent text-[14px] sm:text-[15px] opacity-100 outline-none ${
                 isLight
-                  ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
-                  : 'text-slate-100 caret-sky-400 placeholder-slate-400'
+                  ? 'text-[#0F172A] caret-[#2563EB] placeholder-[#64748B]'
+                  : 'text-[#F8FAFC] caret-[#60A5FA] placeholder-[#94A3B8]'
               }`}
               dir="auto"
+              lang="ar"
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="none"
@@ -554,11 +571,13 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
               enterKeyHint="search"
             />
 
-            {query && (
+            {(query || hasDomText) && (
               <button
                 type="button"
                 onClick={() => {
                   isComposingRef.current = false;
+                  if (inputRef.current) inputRef.current.value = '';
+                  setHasDomText(false);
                   setQuery('');
                   setDebouncedQuery('');
                   clearDraft();
@@ -621,7 +640,7 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
           {/* Submit button */}
           <button
             type="submit"
-            disabled={!trimmedQuery}
+            disabled={!trimmedQuery && !hasDomText}
             className="hidden sm:flex px-4 py-2 rounded-full bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-sm font-semibold items-center gap-1.5 transition shrink-0"
           >
             <Search className="w-4 h-4" />

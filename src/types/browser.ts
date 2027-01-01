@@ -31,6 +31,7 @@ export interface WebSearchResult {
 export type SerpTab =
   | 'ai'
   | 'all'
+  | 'discussions'
   | 'images'
   | 'videos'
   | 'news'
@@ -39,6 +40,17 @@ export type SerpTab =
   | 'books'
   | 'finance';
 
+export type SearchEngineId =
+  | 'all'
+  | 'google'
+  | 'bing'
+  | 'brave'
+  | 'duckduckgo'
+  | 'wikipedia'
+  | 'yandex';
+
+export type SingleSearchEngineId = Exclude<SearchEngineId, 'all'>;
+
 export interface SerpWebResult {
   title: string;
   url: string;
@@ -46,9 +58,18 @@ export interface SerpWebResult {
   siteName: string;
   snippet: string;
   date?: string;
+  publishedDate?: string;
+  timestamp?: number;
   source?: string;
+  engine?: SingleSearchEngineId;
+  engineLabel?: string;
   thumbnail?: string;
+  isVideo?: boolean;
+  videoDuration?: string;
+  videoUrl?: string;
   author?: string;
+  points?: number;
+  commentsCount?: number;
 }
 
 export interface SerpImageResult {
@@ -67,24 +88,34 @@ export interface SerpVideoResult {
   thumbnail?: string;
   channel?: string;
   youtubeId?: string;
+  publishedDate?: string;
+  timestamp?: number;
 }
 
 export type TimeSortFilter = 'all' | 'latest' | 'day' | 'week' | 'month' | 'year';
 
 export interface WebSerpResponse {
   query: string;
+  engine?: SearchEngineId;
   tab: SerpTab;
   results: SerpWebResult[];
   images: SerpImageResult[];
   videos: SerpVideoResult[];
+  discussions?: SerpWebResult[];
   relatedSearches: string[];
   aiOverview: string;
+  aiCitations?: SearchSource[];
+  webSearchQueries?: string[];
   directGatewayUrl: string;
   timestamp: string;
   lang?: 'ar' | 'en';
   dir?: 'rtl' | 'ltr';
   error?: string;
   timeSort?: TimeSortFilter;
+  aiStreamAvailable?: boolean;
+  page?: number;
+  hasMore?: boolean;
+  totalFound?: number;
 }
 
 export interface BrowserTab {
@@ -93,6 +124,7 @@ export interface BrowserTab {
   url: string;
   favicon?: string;
   pinned?: boolean;
+  isPrivate?: boolean;
   isSleeping: boolean;
   savedMemoryMB: number;
   memoryMB: number;

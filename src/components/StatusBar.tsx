@@ -21,7 +21,7 @@ interface StatusBarProps {
   dataSaverEnabled?: boolean;
 }
 
-export const StatusBar: React.FC<StatusBarProps> = ({
+export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   totalSavedMemoryMB,
   gpuEnabled,
   dataSaverEnabled = false,
@@ -33,12 +33,21 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const [showAndroidWebApkGuide, setShowAndroidWebApkGuide] = useState(false);
   const [showInstallSuccess, setShowInstallSuccess] = useState(false);
 
+  const installTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (installTimerRef.current) window.clearTimeout(installTimerRef.current);
+    };
+  }, []);
+
   const handleInstallClick = async () => {
     if (isInstallable) {
       const ok = await install();
       if (ok) {
         setShowInstallSuccess(true);
-        setTimeout(() => setShowInstallSuccess(false), 3000);
+        if (installTimerRef.current) window.clearTimeout(installTimerRef.current);
+        installTimerRef.current = window.setTimeout(() => setShowInstallSuccess(false), 3000);
       }
     } else if (isIOS) {
       setShowIOSGuide(true);
@@ -49,29 +58,29 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
   return (
     <>
-      <footer className="h-5 sm:h-6 bg-[#090d16] border-t border-slate-800/80 px-2 sm:px-3 flex items-center justify-between gap-2 text-[9.5px] sm:text-[10px] text-slate-400 select-none font-mono shrink-0 overflow-hidden">
+      <footer className="hidden lg:flex h-6 bg-[#FFFFFF] dark:bg-[#0F172A] border-t border-[#E2E8F0] dark:border-[#334155] px-3 items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#F8FAFC] select-none font-mono shrink-0 overflow-hidden">
         {/* Right side items in RTL */}
         <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
-          <div className="flex items-center gap-1 text-slate-300 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-            <span className="font-sans font-medium text-slate-200 truncate">
+          <div className="flex items-center gap-1 text-[#0F172A] dark:text-[#F8FAFC] shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB] dark:bg-sky-400" />
+            <span className="font-sans font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
               Alaghalab
             </span>
           </div>
 
-          <div className="flex items-center gap-1 text-emerald-400 shrink-0">
+          <div className="flex items-center gap-1 text-[#059669] dark:text-emerald-400 shrink-0 font-semibold">
             <Lock className="w-2.5 h-2.5" />
             <span>HTTPS</span>
           </div>
 
           {dataSaverEnabled && (
-            <div className="flex items-center gap-1 text-emerald-300 shrink-0 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-700/40">
+            <div className="flex items-center gap-1 text-[#047857] dark:text-emerald-300 shrink-0 bg-[#ECFDF5] dark:bg-emerald-950/60 px-1.5 py-0.5 rounded border border-[#A7F3D0] dark:border-emerald-700/40">
               <Leaf className="w-2.5 h-2.5" />
               <span className="font-sans">توفير البيانات</span>
             </div>
           )}
 
-          <div className="hidden md:flex items-center gap-1 text-amber-300 shrink-0">
+          <div className="hidden md:flex items-center gap-1 text-[#B45309] dark:text-amber-300 shrink-0 font-semibold">
             <Activity className="w-3 h-3" />
             <span>
               توفير {totalSavedMemoryMB} MB
@@ -79,22 +88,22 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </div>
 
           {gpuEnabled && (
-            <div className="hidden lg:flex items-center gap-1 text-cyan-400 shrink-0">
+            <div className="hidden lg:flex items-center gap-1 text-[#0369A1] dark:text-cyan-400 shrink-0 font-semibold">
               <Zap className="w-3 h-3" />
               <span>WebGPU مفعل</span>
             </div>
           )}
 
-          <div className="hidden xl:flex items-center gap-1 text-indigo-300 shrink-0">
+          <div className="hidden xl:flex items-center gap-1 text-[#334155] dark:text-indigo-300 shrink-0">
             {isOnline ? (
               <>
-                <Wifi className="w-3 h-3 text-emerald-400" />
+                <Wifi className="w-3 h-3 text-[#059669] dark:text-emerald-400" />
                 <span>PWA جاهز بدون اتصال</span>
               </>
             ) : (
               <>
-                <WifiOff className="w-3 h-3 text-amber-400 animate-pulse" />
-                <span className="text-amber-400">وضع غير متصل</span>
+                <WifiOff className="w-3 h-3 text-[#B45309] dark:text-amber-400 animate-pulse" />
+                <span className="text-[#B45309] dark:text-amber-400">وضع غير متصل</span>
               </>
             )}
           </div>
@@ -103,28 +112,28 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {/* Left side: PWA Install Button or Native APK badge */}
         <div className="flex items-center gap-2 shrink-0">
           {showInstallSuccess && (
-            <span className="text-emerald-400 flex items-center gap-1 text-[11px] whitespace-nowrap">
+            <span className="text-[#059669] dark:text-emerald-400 flex items-center gap-1 text-[11px] whitespace-nowrap font-semibold">
               <CheckCircle2 className="w-3 h-3" />
               تم التثبيت
             </span>
           )}
 
           {isNativeAndroid ? (
-            <span className="text-sky-300 font-sans text-[10px] flex items-center gap-1 bg-sky-950/50 px-2 py-0.5 rounded border border-sky-700/40 whitespace-nowrap">
+            <span className="text-[#0369A1] dark:text-sky-300 font-sans text-[10px] flex items-center gap-1 bg-[#EFF6FF] dark:bg-sky-950/50 px-2 py-0.5 rounded border border-[#BFDBFE] dark:border-sky-700/40 whitespace-nowrap">
               <Smartphone className="w-3 h-3" />
               <span>تطبيق أندرويد</span>
             </span>
           ) : !isInstalled ? (
             <button
               onClick={handleInstallClick}
-              className="flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-sky-600/30 hover:bg-sky-600/50 text-sky-300 hover:text-white border border-sky-500/40 transition font-sans text-[11px] whitespace-nowrap"
+              className="flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#EFF6FF] hover:bg-[#2563EB] text-[#2563EB] hover:text-white dark:bg-sky-600/30 dark:hover:bg-sky-600/50 dark:text-sky-300 dark:hover:text-white border border-[#BFDBFE] dark:border-sky-500/40 transition font-sans text-[11px] font-semibold whitespace-nowrap"
               title="تثبيت متصفح Alaghalab كتطبيق ويب تقدمي (PWA)"
             >
               <Download className="w-3 h-3" />
               <span>تثبيت PWA</span>
             </button>
           ) : (
-            <span className="text-emerald-400/80 font-sans text-[10px] flex items-center gap-1 bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-900/40 whitespace-nowrap">
+            <span className="text-[#047857] dark:text-emerald-400/90 font-sans text-[10px] flex items-center gap-1 bg-[#ECFDF5] dark:bg-emerald-950/40 px-2 py-0.5 rounded border border-[#A7F3D0] dark:border-emerald-900/40 whitespace-nowrap">
               <CheckCircle2 className="w-3 h-3" />
               <span>مثبت</span>
             </span>
@@ -214,4 +223,5 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       )}
     </>
   );
-};
+});
+

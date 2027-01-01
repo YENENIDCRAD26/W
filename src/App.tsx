@@ -22,6 +22,19 @@ import { VpnTunnelModal, VpnTunnelConfig, VALID_DOH_IDS } from './components/Vpn
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { apiUrl } from './utils/apiBase';
 import { isProbablyUrl, normalizeExternalUrl } from './utils/urlHelpers';
+import { applyWebRtcLeakProtection } from './utils/webrtcGuard';
+import {
+  BraveShieldsConfig,
+  BrowserPrefs,
+  readShieldsConfig,
+  writeShieldsConfig,
+  readBrowserPrefs,
+  writeBrowserPrefs,
+  clearAllLocalBrowserData,
+  resolveBangQuery,
+  getUnifiedSearchEngine,
+  BRAVE_PREFS_CHANGED_EVENT,
+} from './utils/braveSettings';
 import {
   INITIAL_PROCESSES,
   INITIAL_DOWNLOADS,
@@ -49,6 +62,9 @@ const DEFAULT_VPN_CONFIG: VpnTunnelConfig = {
   dohProvider: 'auto',
   route: 'auto',
   region: 'auto',
+  proxyRouting: true,
+  preventWebRtcLeak: true,
+  sendPrivacyHeaders: true,
 };
 
 function pushTabHistory(tab: BrowserTab, nextUrl: string): { history: string[]; historyIndex: number } {
@@ -81,6 +97,32 @@ function getTabHistoryState(tab?: BrowserTab): { history: string[]; index: numbe
   };
 }
 
+function freezeBackgroundTabs(
+  list: BrowserTab[],
+  activeId: string,
+  keepSecondId?: string
+): BrowserTab[] {
+  return list.map((t) => {
+    if (t.id === activeId || (keepSecondId && t.id === keepSecondId)) {
+      return t.isSleeping ? { ...t, isSleeping: false, memoryMB: 120 } : t;
+    }
+    if (t.isSleeping && !t.searchResult && (!t.content?.body || t.content.body.length <= 200)) {
+      return t;
+    }
+    return {
+      ...t,
+      isSleeping: true,
+      savedMemoryMB: Math.max(t.savedMemoryMB || 0, 180),
+      memoryMB: 32,
+      searchResult: undefined,
+      content: {
+        ...t.content,
+        body: t.content?.body && t.content.body.length > 200 ? '' : t.content?.body || '',
+      },
+    };
+  });
+}
+
 export default function App() {
   // Navigation & View States (starts on the clean pure-white Google search viewport)
   const [currentView, setCurrentView] = useState<ActiveView>('search');
@@ -102,7 +144,7 @@ export default function App() {
   const [isToolbarPinned, setIsToolbarPinned] = useState<boolean>(false);
   const [isSearchInputFocused, setIsSearchInputFocused] = useState<boolean>(false);
 
-  // Unified SearchInputState (Single Source of Truth across top omnibox, overlay, and search view)
+  // Unified SearchInputState stored in ref to prevent full-App re-renders on every keystroke
   const [searchDraft, setSearchDraft] = useState<string>(() => {
     try {
       return sessionStorage.getItem('alaghalab_search_draft_v1') || '';
@@ -110,6 +152,16 @@ export default function App() {
       return '';
     }
   });
+  const searchDraftRef = React.useRef<string>(searchDraft);
+  const draftSaveTimerRef = React.useRef<number | null>(null);
+  const backExitTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
+      if (backExitTimerRef.current !== null) window.clearTimeout(backExitTimerRef.current);
+    };
+  }, []);
 
   // Global Day / Night Theme (default pure white #FFFFFF matching reference screenshot)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -169,6 +221,39 @@ export default function App() {
     setDataSaverEnabled((prev) => !prev);
   }, []);
 
+  // Brave Shields & Browser Preferences (persisted locally + synced via event)
+  const [shieldsConfig, setShieldsConfig] = useState<BraveShieldsConfig>(() => readShieldsConfig());
+  const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => readBrowserPrefs());
+
+  useEffect(() => {
+    const onPrefsChanged = () => {
+      setShieldsConfig(readShieldsConfig());
+      setBrowserPrefs(readBrowserPrefs());
+    };
+    window.addEventListener(BRAVE_PREFS_CHANGED_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(BRAVE_PREFS_CHANGED_EVENT, onPrefsChanged);
+  }, []);
+
+  const handleChangeShields = useCallback((next: BraveShieldsConfig) => {
+    setShieldsConfig(next);
+    writeShieldsConfig(next);
+  }, []);
+
+  const handleChangeBrowserPrefs = useCallback((next: BrowserPrefs) => {
+    setBrowserPrefs(next);
+    writeBrowserPrefs(next);
+  }, []);
+
+  // Clear Data on Exit when enabled in Settings
+  useEffect(() => {
+    if (!browserPrefs.clearDataOnExit) return;
+    const handleBeforeUnload = () => {
+      clearAllLocalBrowserData();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [browserPrefs.clearDataOnExit]);
+
   const handleToolbarScrollDirection = useCallback(
     (dir: 'up' | 'down') => {
       if (isToolbarPinned || isSearchInputFocused || showSearchOverlay) {
@@ -187,20 +272,32 @@ export default function App() {
     }
   }, []);
 
+  // Zero-lag draft persistence: update ref + debounced sessionStorage without triggering full-App re-renders per keystroke
   const handleSearchDraftChange = useCallback((nextDraft: string) => {
-    setSearchDraft(nextDraft);
-    try {
-      if (nextDraft) {
-        sessionStorage.setItem('alaghalab_search_draft_v1', nextDraft);
-      } else {
-        sessionStorage.removeItem('alaghalab_search_draft_v1');
-      }
-    } catch {
-      // ignore
+    searchDraftRef.current = nextDraft;
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
     }
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      try {
+        if (nextDraft) {
+          sessionStorage.setItem('alaghalab_search_draft_v1', nextDraft);
+        } else {
+          sessionStorage.removeItem('alaghalab_search_draft_v1');
+        }
+      } catch {
+        // ignore
+      }
+    }, 300);
   }, []);
 
   const handleClearSearchDraft = useCallback(() => {
+    searchDraftRef.current = '';
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
     setSearchDraft('');
     try {
       sessionStorage.removeItem('alaghalab_search_draft_v1');
@@ -237,6 +334,11 @@ export default function App() {
           dohProvider: doh,
           route,
           region,
+          proxyRouting: typeof parsed?.proxyRouting === 'boolean' ? parsed.proxyRouting : true,
+          preventWebRtcLeak:
+            typeof parsed?.preventWebRtcLeak === 'boolean' ? parsed.preventWebRtcLeak : true,
+          sendPrivacyHeaders:
+            typeof parsed?.sendPrivacyHeaders === 'boolean' ? parsed.sendPrivacyHeaders : true,
         };
       }
     } catch {
@@ -244,6 +346,11 @@ export default function App() {
     }
     return DEFAULT_VPN_CONFIG;
   });
+
+  // Apply real client-side WebRTC IP leak protection whenever VPN or guard toggle changes
+  useEffect(() => {
+    applyWebRtcLeakProtection(vpnConfig.enabled && vpnConfig.preventWebRtcLeak !== false);
+  }, [vpnConfig.enabled, vpnConfig.preventWebRtcLeak]);
 
   useEffect(() => {
     const endpoint = vpnConfig.enabled ? '/api/vpn/connect' : '/api/vpn/disconnect';
@@ -254,6 +361,9 @@ export default function App() {
         doh: vpnConfig.dohProvider,
         route: vpnConfig.route,
         region: vpnConfig.region || 'auto',
+        proxyRouting: vpnConfig.proxyRouting !== false,
+        sendPrivacyHeaders: vpnConfig.sendPrivacyHeaders !== false,
+        preventWebRtcLeak: vpnConfig.preventWebRtcLeak !== false,
       }),
     }).catch(() => {});
   }, []);
@@ -274,6 +384,9 @@ export default function App() {
         doh: next.dohProvider,
         route: next.route,
         region: next.region || 'auto',
+        proxyRouting: next.proxyRouting !== false,
+        sendPrivacyHeaders: next.sendPrivacyHeaders !== false,
+        preventWebRtcLeak: next.preventWebRtcLeak !== false,
       }),
     }).catch(() => {});
   }, []);
@@ -281,7 +394,7 @@ export default function App() {
   // Hardware & Processes state
   const [processes, setProcesses] = useState<BrowserProcess[]>(INITIAL_PROCESSES);
   const [gpuEnabled, setGpuEnabled] = useState<boolean>(true);
-  const [cpuUsage, setCpuUsage] = useState<number>(4.2);
+  const [cpuUsage] = useState<number>(4.2);
 
   // Downloads state (persisted in localStorage so deleted videos remain deleted)
   const DOWNLOADS_KEY = 'alaghalab_downloads_v2';
@@ -299,11 +412,14 @@ export default function App() {
   });
 
   useEffect(() => {
-    try {
-      localStorage.setItem(DOWNLOADS_KEY, JSON.stringify(downloads));
-    } catch {
-      // ignore storage quota errors
-    }
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem(DOWNLOADS_KEY, JSON.stringify(downloads));
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 400);
+    return () => window.clearTimeout(t);
   }, [downloads]);
 
   // AI Chat state
@@ -333,6 +449,8 @@ export default function App() {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const secondTab = tabs.find((t) => t.id !== activeTabId) || tabs[1] || tabs[0];
   const activeHistoryState = getTabHistoryState(activeTab);
+  const activeTabIsPrivateRef = React.useRef<boolean>(Boolean(activeTab?.isPrivate));
+  activeTabIsPrivateRef.current = Boolean(activeTab?.isPrivate);
 
   const activeDownloadsCount = downloads.filter(
     (d) => d.status === 'downloading' || d.status === 'resumed'
@@ -340,12 +458,16 @@ export default function App() {
 
   const totalSavedMemoryMB = tabs.reduce((acc, t) => acc + (t.isSleeping ? t.savedMemoryMB : 0), 1420);
 
-  // Realistic Download Progress Simulation
+  // Realistic Download Progress Simulation — runs ONLY while at least one download is active
   useEffect(() => {
+    if (activeDownloadsCount === 0) return;
+
     const interval = setInterval(() => {
-      setDownloads((prevDownloads) =>
-        prevDownloads.map((item) => {
+      setDownloads((prevDownloads) => {
+        let changed = false;
+        const next = prevDownloads.map((item) => {
           if (item.status === 'downloading' || item.status === 'resumed') {
+            changed = true;
             const increment = Math.round(item.speedBytesPerSec * 0.5);
             const newDownloaded = Math.min(item.downloadedBytes + increment, item.totalBytes);
             const newProgress = Math.min(Math.round((newDownloaded / item.totalBytes) * 100), 100);
@@ -357,7 +479,7 @@ export default function App() {
                 ...item,
                 downloadedBytes: item.totalBytes,
                 progress: 100,
-                status: 'completed',
+                status: 'completed' as const,
                 speedBytesPerSec: 0,
                 timeRemainingSeconds: 0,
                 fileSizeText: `مكتمل - ${(item.totalBytes / (1024 * 1024)).toFixed(1)} MB`,
@@ -375,23 +497,13 @@ export default function App() {
             };
           }
           return item;
-        })
-      );
+        });
+        return changed ? next : prevDownloads;
+      });
     }, 1000);
 
     return () => clearInterval(interval);
-  }, []);
-
-  // CPU usage subtle fluctuation
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setCpuUsage((prev) => {
-        const delta = (Math.random() - 0.5) * 1.5;
-        return Number(Math.max(2.1, Math.min(18.5, prev + delta)).toFixed(1));
-      });
-    }, 3000);
-    return () => clearInterval(interval);
-  }, []);
+  }, [activeDownloadsCount]);
 
   // Real-time Web Search (delegates live multi-vertical SERP fetching to WebSearchView -> /api/web-serp)
   const handleWebSearch = useCallback((rawQuery: string) => {
@@ -403,56 +515,137 @@ export default function App() {
     setIsSearching(false);
     setShowMobileMenu(false);
 
-    // Save to history (deduplicated, newest first, max 10)
-    setSearchHistory((prev) => [query, ...prev.filter((q) => q !== query)].slice(0, 10));
+    // Save to history only when NOT in a Private Window (deduplicated, newest first, max 10)
+    if (!activeTabIsPrivateRef.current) {
+      setSearchHistory((prev) => [query, ...prev.filter((q) => q !== query)].slice(0, 10));
+    }
 
-    // Update or create a dedicated search tab
-    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    // Update or create a dedicated search tab using the clean engine URL
+    const activeEng = getUnifiedSearchEngine(browserPrefs.defaultSearchEngine);
+    const searchUrl = activeEng.buildUrl(query);
     const tabId = `search-${Date.now()}`;
     setTabs((prev) => {
       const existingSearchTab = prev.find((t) => t.tabType === 'search');
       if (existingSearchTab) {
         setActiveTabId(existingSearchTab.id);
-        return prev.map((t) =>
-          t.id === existingSearchTab.id
-            ? {
-                ...t,
-                title: `بحث: ${query}`,
-                url: searchUrl,
-                isSleeping: false,
-                searchQuery: query,
-                isSearching: false,
-              }
-            : t
+        return freezeBackgroundTabs(
+          prev.map((t) =>
+            t.id === existingSearchTab.id
+              ? {
+                  ...t,
+                  title: `${activeEng.labelAr}: ${query}`,
+                  url: searchUrl,
+                  isSleeping: false,
+                  searchQuery: query,
+                  isSearching: false,
+                }
+              : t
+          ),
+          existingSearchTab.id
         );
       }
       setActiveTabId(tabId);
-      return [
-        ...prev,
-        {
-          id: tabId,
-          title: `بحث: ${query}`,
-          url: searchUrl,
-          isSleeping: false,
-          savedMemoryMB: 0,
-          memoryMB: 96,
-          processId: `proc-${tabId}`,
-          isSecure: true,
-          tabType: 'search',
-          searchQuery: query,
-          isSearching: false,
-          content: {
-            title: `نتائج بحث الويب: ${query}`,
-            description: 'بحث ويب مباشر متعدد التصنيفات داخل التطبيق',
-            body: '',
-            readingTime: 'فوري',
+      return freezeBackgroundTabs(
+        [
+          ...prev,
+          {
+            id: tabId,
+            title: `${activeEng.labelAr}: ${query}`,
+            url: searchUrl,
+            isSleeping: false,
+            savedMemoryMB: 0,
+            memoryMB: 96,
+            processId: `proc-${tabId}`,
+            isSecure: true,
+            tabType: 'search',
+            searchQuery: query,
+            isSearching: false,
+            content: {
+              title: `نتائج بحث الويب: ${query}`,
+              description: 'بحث ويب مباشر متعدد التصنيفات داخل التطبيق',
+              body: '',
+              readingTime: 'فوري',
+            },
           },
-        },
-      ];
+        ],
+        tabId
+      );
     });
-  }, []);
+  }, [browserPrefs.defaultSearchEngine]);
 
-  // Tab management handlers
+  // Optimistic instant engine switch + optional instant search (never opens blocked engine homepage iframe)
+  const handleSearchWithEngine = useCallback(
+    (engineId: string, rawQuery: string) => {
+      const eng = getUnifiedSearchEngine(engineId);
+      handleChangeBrowserPrefs({ ...browserPrefs, defaultSearchEngine: eng.id });
+      const query = rawQuery.trim();
+      setIsToolbarCollapsed(false);
+      setShowMobileMenu(false);
+      setCurrentView('search');
+      if (!query) {
+        setActiveSearchQuery('');
+        setSearchDraft('');
+        return;
+      }
+      setActiveSearchQuery(query);
+      setIsSearching(false);
+      if (!activeTabIsPrivateRef.current) {
+        setSearchHistory((prev) => [query, ...prev.filter((q) => q !== query)].slice(0, 10));
+      }
+      const searchUrl = eng.buildUrl(query);
+      const tabId = `search-${Date.now()}`;
+      setTabs((prev) => {
+        const existingSearchTab = prev.find((t) => t.tabType === 'search');
+        if (existingSearchTab) {
+          setActiveTabId(existingSearchTab.id);
+          return freezeBackgroundTabs(
+            prev.map((t) =>
+              t.id === existingSearchTab.id
+                ? {
+                    ...t,
+                    title: `${eng.labelAr}: ${query}`,
+                    url: searchUrl,
+                    isSleeping: false,
+                    searchQuery: query,
+                    isSearching: false,
+                  }
+                : t
+            ),
+            existingSearchTab.id
+          );
+        }
+        setActiveTabId(tabId);
+        return freezeBackgroundTabs(
+          [
+            ...prev,
+            {
+              id: tabId,
+              title: `${eng.labelAr}: ${query}`,
+              url: searchUrl,
+              isSleeping: false,
+              savedMemoryMB: 0,
+              memoryMB: 96,
+              processId: `proc-${tabId}`,
+              isSecure: true,
+              tabType: 'search',
+              searchQuery: query,
+              isSearching: false,
+              content: {
+                title: `نتائج بحث الويب: ${query}`,
+                description: 'بحث ويب مباشر متعدد التصنيفات داخل التطبيق',
+                body: '',
+                readingTime: 'فوري',
+              },
+            },
+          ],
+          tabId
+        );
+      });
+    },
+    [browserPrefs, handleChangeBrowserPrefs]
+  );
+
+  // Tab management handlers (automatically freezes inactive background tabs to unload DOM/iframe memory)
   const handleSelectTab = (id: string) => {
     setActiveTabId(id);
     const chosen = tabs.find((t) => t.id === id);
@@ -460,19 +653,20 @@ export default function App() {
       setCurrentView('search');
       if (chosen.searchResult) setActiveSearchResult(chosen.searchResult);
       if (chosen.searchQuery) setActiveSearchQuery(chosen.searchQuery);
+    } else {
+      setCurrentView('browser');
     }
-    setTabs((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, isSleeping: false } : t))
-    );
+    setTabs((prev) => freezeBackgroundTabs(prev, id, isSplitView ? secondTab?.id : undefined));
   };
 
   const handleCloseTab = (id: string) => {
     if (tabs.length <= 1) return;
     const remaining = tabs.filter((t) => t.id !== id);
-    setTabs(remaining);
+    const nextActiveId = activeTabId === id ? remaining[0].id : activeTabId;
     if (activeTabId === id) {
-      setActiveTabId(remaining[0].id);
+      setActiveTabId(nextActiveId);
     }
+    setTabs(freezeBackgroundTabs(remaining, nextActiveId));
   };
 
   const handleNewTab = () => {
@@ -496,12 +690,39 @@ export default function App() {
         readingTime: 'دقيقتان',
       },
     };
-    setTabs((prev) => [...prev, newTabObj]);
+    setTabs((prev) => freezeBackgroundTabs([...prev, newTabObj], newId));
     setActiveTabId(newId);
     setCurrentView('search');
   };
 
-  // Smart navigation: runs live Web Search if input isn't a URL
+  const handleNewPrivateTab = () => {
+    const newId = `private-${Date.now()}`;
+    const newTabObj: BrowserTab = {
+      id: newId,
+      title: 'نافذة خاصة | متصفح Alaghalab',
+      url: 'https://alaghalab.internal/private-tab',
+      isSleeping: false,
+      savedMemoryMB: 0,
+      memoryMB: 110,
+      processId: `proc-${newId}`,
+      isSecure: true,
+      isPrivate: true,
+      readerModeAvailable: true,
+      history: ['https://alaghalab.internal/private-tab'],
+      historyIndex: 0,
+      content: {
+        title: 'نافذة خاصة (Private Window)',
+        description: 'لا يتم حفظ سجل البحث أو ملفات تعريف الارتباط في هذه النافذة.',
+        body: 'أنت الآن تتصفح في وضع النافذة الخاصة. أي عمليات بحث تجريها في هذا التبويب لن تُحفظ في سجل البحث المحلي.',
+        readingTime: 'خاص',
+      },
+    };
+    setTabs((prev) => freezeBackgroundTabs([...prev, newTabObj], newId));
+    setActiveTabId(newId);
+    setCurrentView('search');
+  };
+
+  // Smart navigation: supports Bangs (!w, !yt, !r...), HTTPS upgrade, and live Web Search
   const handleNavigate = (urlOrQuery: string) => {
     const trimmed = urlOrQuery.trim();
     if (!trimmed) return;
@@ -511,12 +732,21 @@ export default function App() {
       return;
     }
 
+    const bangMatch = resolveBangQuery(trimmed, 'ar');
+    if (bangMatch) {
+      handleOpenUrlInBrowser(bangMatch.url, bangMatch.bang.labelAr);
+      return;
+    }
+
     if (!isProbablyUrl(trimmed)) {
       handleWebSearch(trimmed);
       return;
     }
 
-    const cleanUrl = normalizeExternalUrl(trimmed);
+    let cleanUrl = normalizeExternalUrl(trimmed);
+    if (shieldsConfig.httpsUpgrade && cleanUrl.startsWith('http://')) {
+      cleanUrl = 'https://' + cleanUrl.slice('http://'.length);
+    }
 
     setTabs((prev) =>
       prev.map((t) => {
@@ -574,7 +804,7 @@ export default function App() {
         readingTime: 'مباشر',
       },
     };
-    setTabs((prev) => [...prev, newTabObj]);
+    setTabs((prev) => freezeBackgroundTabs([...prev, newTabObj], newId));
     setActiveTabId(newId);
     setIsReaderMode(false);
     setCurrentView('browser');
@@ -852,7 +1082,17 @@ export default function App() {
           ? { text: message, targetLang: 'en' }
           : mode === 'summarize'
           ? { content: message, title: activeTab.content.title }
-          : { prompt: message, mode, useWebSearch: mode === 'search' };
+          : {
+              prompt: message,
+              mode,
+              useWebSearch: mode === 'search',
+              pageContext: {
+                title: activeTab.content.title || activeTab.title,
+                url: activeTab.url,
+                body: activeTab.content.body,
+              },
+              leoStyle: browserPrefs.leoStyle,
+            };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -909,6 +1149,10 @@ export default function App() {
     if (window.innerWidth < 1024) setCurrentView('ai');
     handleSendMessage(`ترجم النص التالي بدقة:\n${text.slice(0, 600)}`, 'translate');
   };
+
+  const handleClearLeoChat = useCallback(() => {
+    setChatHistory([]);
+  }, []);
 
   const handleSelectView = (view: ActiveView) => {
     setCurrentView(view);
@@ -1001,7 +1245,8 @@ export default function App() {
       }
       lastRootBackRef.current = now;
       setBackExitToast(true);
-      window.setTimeout(() => setBackExitToast(false), 2200);
+      if (backExitTimerRef.current !== null) window.clearTimeout(backExitTimerRef.current);
+      backExitTimerRef.current = window.setTimeout(() => setBackExitToast(false), 2200);
       try {
         window.history.pushState({ alaghalabGuard: true }, '');
       } catch {
@@ -1028,10 +1273,17 @@ export default function App() {
     { id: 'browser', label: 'تصفح', icon: Compass },
   ];
 
+  const fontSizeClass =
+    browserPrefs.fontSize === 'sm'
+      ? 'text-sm'
+      : browserPrefs.fontSize === 'lg'
+      ? 'text-lg'
+      : 'text-base';
+
   return (
     <div
-      className={`flex flex-col h-[100dvh] w-screen overflow-hidden font-['Cairo',sans-serif] ${
-        theme === 'light' ? 'bg-white text-[#202124]' : 'bg-[#090d16] text-slate-100'
+      className={`fixed inset-0 flex flex-col h-dvh w-full overflow-hidden font-['Cairo',sans-serif] ${fontSizeClass} ${
+        theme === 'light' ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
       }`}
     >
       {/* 1. Top Browser Chrome: Collapsible Single-Row Tabs & Smart Search Omnibox */}
@@ -1080,10 +1332,19 @@ export default function App() {
           });
         }}
         searchDraft={searchDraft}
+        shieldsConfig={shieldsConfig}
+        onChangeShields={handleChangeShields}
+        isPrivateMode={Boolean(activeTab?.isPrivate)}
+        onNewPrivateTab={handleNewPrivateTab}
+        defaultSearchEngine={browserPrefs.defaultSearchEngine}
+        onChangeSearchEngine={(engineId) =>
+          handleChangeBrowserPrefs({ ...browserPrefs, defaultSearchEngine: engineId })
+        }
+        onSearchWithEngine={handleSearchWithEngine}
       />
 
       {/* 2. Main Workspace Layout */}
-      <div className="flex-1 flex overflow-hidden relative">
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
         {/* Desktop Left: Download Manager Column */}
         {showDownloads && (
           <div className="hidden lg:flex h-full">
@@ -1109,17 +1370,20 @@ export default function App() {
               chatHistory={chatHistory}
               onSendMessage={handleSendMessage}
               currentTabContent={{
-                title: activeTab.content.title,
+                title: activeTab.content.title || activeTab.title,
                 body: activeTab.content.body,
+                url: activeTab.url,
               }}
+              onClearChat={handleClearLeoChat}
+              onOpenUrl={handleOpenUrlInBrowser}
             />
           </div>
         )}
 
         {/* Center Main Content Area (Full width on mobile, flexible on desktop) */}
         <main
-          className={`flex-1 min-w-0 flex flex-col h-full overflow-hidden relative ${
-            theme === 'light' ? 'bg-white' : 'bg-[#0a0f1d]'
+          className={`flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden relative ${
+            theme === 'light' ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
           }`}
         >
           {currentView === 'dashboard' ? (
@@ -1188,9 +1452,12 @@ export default function App() {
                   chatHistory={chatHistory}
                   onSendMessage={handleSendMessage}
                   currentTabContent={{
-                    title: activeTab.content.title,
+                    title: activeTab.content.title || activeTab.title,
                     body: activeTab.content.body,
+                    url: activeTab.url,
                   }}
+                  onClearChat={handleClearLeoChat}
+                  onOpenUrl={handleOpenUrlInBrowser}
                 />
               </div>
             </div>
@@ -1223,6 +1490,9 @@ export default function App() {
                 onRouteChange={(nextRoute) => handleChangeVpnConfig({ ...vpnConfig, route: nextRoute })}
                 onOpenVpnModal={() => setShowVpnModal(true)}
                 onRegisterBackHandler={registerSubBackHandler}
+                onScrollDirectionChange={handleToolbarScrollDirection}
+                onInstantSearch={handleSearchWithEngine}
+                appTheme={theme}
               />
             </AppErrorBoundary>
           )}
@@ -1260,42 +1530,44 @@ export default function App() {
         )}
       </div>
 
-      {/* Mobile Bottom Navigation Bar (single clean row matching reference screenshot) */}
-      <nav
-        className={`lg:hidden px-1 py-1 flex items-center justify-around shrink-0 select-none border-t ${
-          theme === 'light'
-            ? 'bg-white border-[#e8eaed]'
-            : 'bg-[#0f172a] border-slate-800/90'
-        }`}
-      >
-        {mobileNavItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = currentView === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => handleSelectView(item.id)}
-              className={`relative flex flex-col items-center gap-0.5 px-2.5 py-1 rounded-xl text-[10px] font-semibold transition ${
-                isActive
-                  ? theme === 'light'
-                    ? 'text-[#1a73e8] bg-[#e8f0fe]'
-                    : 'text-sky-400 bg-sky-950/50'
-                  : theme === 'light'
-                  ? 'text-[#5f6368] hover:text-[#202124]'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{item.label}</span>
-              {item.id === 'downloads' && activeDownloadsCount > 0 && (
-                <span className="absolute -top-0.5 left-0.5 bg-emerald-500 text-black text-[8px] font-bold px-1 rounded-full leading-tight">
-                  {activeDownloadsCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+      {/* Mobile Bottom Navigation Bar — Clean, uniform icons & centered labels */}
+      {browserPrefs.showBottomBar !== false && (
+        <nav
+          className={`lg:hidden px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex items-center justify-around shrink-0 select-none border-t ${
+            theme === 'light'
+              ? 'bg-[#FFFFFF] border-[#E2E8F0] text-[#0F172A]'
+              : 'bg-[#0F172A] border-[#334155] text-[#F8FAFC]'
+          }`}
+        >
+          {mobileNavItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = currentView === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => handleSelectView(item.id)}
+                className={`relative flex-1 flex flex-col items-center justify-center gap-1 py-1.5 rounded-lg text-[11px] font-medium transition ${
+                  isActive
+                    ? theme === 'light'
+                      ? 'text-[#2563EB] bg-[#EFF6FF] font-bold'
+                      : 'text-[#60A5FA] bg-[#2563EB]/20 font-bold'
+                    : theme === 'light'
+                    ? 'text-[#475569] hover:text-[#0F172A]'
+                    : 'text-[#CBD5E1] hover:text-[#F8FAFC]'
+                }`}
+              >
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="leading-none text-center truncate max-w-full">{item.label}</span>
+                {item.id === 'downloads' && activeDownloadsCount > 0 && (
+                  <span className="absolute top-0.5 left-1/2 -translate-x-5 bg-[#059669] text-white text-[9px] font-bold px-1 rounded-full leading-tight">
+                    {activeDownloadsCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {/* 3. Bottom Status Bar */}
       <StatusBar
@@ -1342,6 +1614,11 @@ export default function App() {
         onChangeTheme={setTheme}
         dataSaverEnabled={dataSaverEnabled}
         onToggleDataSaver={handleToggleDataSaver}
+        shieldsConfig={shieldsConfig}
+        onChangeShields={handleChangeShields}
+        browserPrefs={browserPrefs}
+        onChangeBrowserPrefs={handleChangeBrowserPrefs}
+        onClearLeoChat={handleClearLeoChat}
       />
 
       <VpnTunnelModal
@@ -1355,7 +1632,7 @@ export default function App() {
       <SearchOverlay
         isOpen={showSearchOverlay}
         onClose={() => setShowSearchOverlay(false)}
-        initialValue={searchDraft || (activeTab.tabType === 'search' ? activeTab.searchQuery || '' : '')}
+        initialValue={searchDraftRef.current || (activeTab.tabType === 'search' ? activeTab.searchQuery || '' : '')}
         activeTabTitle={activeTab.title}
         activeTabUrl={activeTab.url}
         searchHistory={searchHistory}

@@ -16,15 +16,24 @@ import {
   X,
   Moon,
   Sun,
-  Search,
   Menu,
   Leaf,
   ChevronUp,
   ChevronDown,
   Pin,
   PinOff,
+  EyeOff,
+  MoreVertical,
 } from 'lucide-react';
 import { BrowserTab } from '../types/browser';
+import { BraveShieldsPopover } from './BraveShieldsPopover';
+import {
+  BraveShieldsConfig,
+  DEFAULT_SHIELDS_CONFIG,
+  UNIFIED_SEARCH_ENGINES,
+  getUnifiedSearchEngine,
+} from '../utils/braveSettings';
+import { ImeSafeInput } from './ImeSafeInput';
 
 interface BrowserChromeProps {
   tabs: BrowserTab[];
@@ -62,9 +71,16 @@ interface BrowserChromeProps {
   onToggleCollapse?: () => void;
   onTogglePin?: () => void;
   searchDraft?: string;
+  shieldsConfig?: BraveShieldsConfig;
+  onChangeShields?: (next: BraveShieldsConfig) => void;
+  isPrivateMode?: boolean;
+  onNewPrivateTab?: () => void;
+  defaultSearchEngine?: string;
+  onChangeSearchEngine?: (engineId: string) => void;
+  onSearchWithEngine?: (engineId: string, query: string) => void;
 }
 
-export const BrowserChrome: React.FC<BrowserChromeProps> = ({
+export const BrowserChrome: React.FC<BrowserChromeProps> = React.memo(({
   tabs,
   activeTabId,
   onSelectTab,
@@ -100,12 +116,23 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
   onToggleCollapse,
   onTogglePin,
   searchDraft = '',
+  shieldsConfig = DEFAULT_SHIELDS_CONFIG,
+  onChangeShields,
+  isPrivateMode = false,
+  onNewPrivateTab,
+  defaultSearchEngine = 'google',
+  onChangeSearchEngine,
+  onSearchWithEngine,
 }) => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [urlInput, setUrlInput] = useState(
     searchDraft || activeTab?.searchQuery || activeTab?.url || 'https://www.google.com'
   );
   const [showTabsDropdown, setShowTabsDropdown] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showEngineMenu, setShowEngineMenu] = useState(false);
+  const omniboxInputRef = React.useRef<HTMLInputElement>(null);
+  const activeEngine = getUnifiedSearchEngine(defaultSearchEngine);
 
   React.useEffect(() => {
     if (searchDraft) {
@@ -123,12 +150,13 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (urlInput.trim()) {
-      onNavigate(urlInput.trim());
+    const liveVal = (omniboxInputRef.current?.value ?? urlInput).trim();
+    if (liveVal) {
+      onNavigate(liveVal);
     }
   };
 
-  const isLight = theme === 'light';
+  const isLight = theme === 'light' && !isPrivateMode;
   const displayDomain = (() => {
     try {
       const raw = activeTab?.searchQuery || activeTab?.url || 'google.com';
@@ -140,19 +168,33 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
     }
   })();
 
+  const surfaceBtnCls = isLight
+    ? 'bg-[#F8FAFC] hover:bg-[#F1F5F9] border-[#E2E8F0] text-[#0F172A]'
+    : 'bg-[#1E293B] hover:bg-[#334155] border-[#334155] text-[#F8FAFC]';
+
+  const menuItemCls = isLight
+    ? 'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium text-[#0F172A] hover:bg-[#F1F5F9] transition text-right'
+    : 'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium text-[#F8FAFC] hover:bg-[#334155] transition text-right';
+
+  const popoverCls = isLight
+    ? 'bg-[#FFFFFF] border border-[#E2E8F0] text-[#0F172A] shadow-lg rounded-xl'
+    : 'bg-[#1E293B] border border-[#334155] text-[#F8FAFC] shadow-lg rounded-xl';
+
   return (
     <header
-      className={`relative z-30 select-none shrink-0 transition-all duration-200 ease-out ${
-        isLight
-          ? 'bg-white border-b border-[#e8eaed]'
-          : 'bg-[#0f172a] border-b border-slate-800/80'
+      className={`relative z-30 select-none shrink-0 transition-all duration-200 ease-out border-b ${
+        isPrivateMode
+          ? 'bg-[#1a102e] border-violet-500/40'
+          : isLight
+          ? 'bg-[#FFFFFF] border-[#E2E8F0]'
+          : 'bg-[#0B0F19] border-[#334155]'
       }`}
     >
-      {/* Collapsed Mini Strip — quick tap to restore toolbar */}
+      {/* Collapsed Mini Strip */}
       {isCollapsed && (
         <div
-          className={`h-6 px-2.5 flex items-center justify-between gap-2 text-[11px] ${
-            isLight ? 'bg-[#f8f9fa] text-[#5f6368]' : 'bg-[#0b1222] text-slate-300'
+          className={`h-7 px-3 flex items-center justify-between gap-2 text-[12px] ${
+            isLight ? 'bg-[#F8FAFC] text-[#475569]' : 'bg-[#0B0F19] text-[#CBD5E1]'
           }`}
         >
           <button
@@ -161,7 +203,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
             className="flex items-center gap-1.5 min-w-0 hover:opacity-80 transition"
             title="إظهار شريط الأدوات"
           >
-            <Lock className={`w-2.5 h-2.5 shrink-0 ${isLight ? 'text-[#1e8e3e]' : 'text-emerald-400'}`} />
+            <Lock className="w-3 h-3 shrink-0 text-[#059669]" />
             <span dir="ltr" className="truncate font-medium">
               {displayDomain}
             </span>
@@ -169,12 +211,11 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
           <button
             type="button"
             onClick={onToggleCollapse}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold transition ${
+            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border transition ${
               isLight
-                ? 'bg-white border border-[#dadce0] text-[#1a73e8] hover:bg-[#e8f0fe]'
-                : 'bg-slate-800 border border-slate-700 text-sky-300 hover:bg-slate-700'
+                ? 'bg-white border-[#E2E8F0] text-[#2563EB] hover:bg-[#EFF6FF]'
+                : 'bg-[#1E293B] border-[#334155] text-[#60A5FA] hover:bg-[#334155]'
             }`}
-            title="إظهار شريط الأدوات العلوي"
           >
             <ChevronDown className="w-3 h-3" />
             <span>إظهار الشريط</span>
@@ -182,169 +223,75 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
         </div>
       )}
 
-      {/* Unified Single-Row Top Toolbar (auto-collapsible on scroll) */}
+      {/* Clean, Uncluttered Single-Row Top Toolbar */}
       <div
-        className={`flex items-center px-2 gap-1.5 overflow-x-auto no-scrollbar whitespace-nowrap transition-all duration-200 ease-out ${
-          isCollapsed ? 'h-0 opacity-0 pointer-events-none overflow-hidden' : 'h-12 opacity-100'
+        className={`flex items-center px-2.5 sm:px-3 gap-2 transition-all duration-200 ease-out ${
+          isCollapsed ? 'h-0 opacity-0 pointer-events-none overflow-hidden' : 'h-14 opacity-100'
         }`}
       >
-        {/* Menu (Mobile/Tablet) */}
+        {/* Mobile Menu Button */}
         {onToggleMobileMenu && (
           <button
             type="button"
             onClick={onToggleMobileMenu}
-            className="lg:hidden p-1.5 hover:bg-slate-800 rounded-lg text-slate-300 hover:text-white transition shrink-0"
+            className={`lg:hidden h-9 w-9 inline-flex items-center justify-center rounded-lg border transition shrink-0 ${surfaceBtnCls}`}
             title="القائمة"
+            aria-label="فتح القائمة الجانبية"
           >
-            <Menu className="w-4 h-4" />
+            <Menu className="w-4.5 h-4.5" />
           </button>
         )}
 
-        {/* Always-visible Back button (mobile + desktop) with clear enabled/disabled state */}
+        {/* Back button */}
         <button
           type="button"
           disabled={!canGoBack}
           onClick={() => onGoBack?.()}
-          className={`h-8 w-8 inline-flex items-center justify-center rounded-full transition shrink-0 active:scale-95 disabled:opacity-30 disabled:pointer-events-none ${
-            isLight
-              ? 'text-[#111111] hover:bg-[#f1f3f4] active:bg-[#e8eaed] border border-transparent hover:border-[#dadce0]'
-              : 'text-slate-100 hover:bg-slate-800 active:bg-slate-700 border border-transparent hover:border-slate-700'
-          }`}
+          className={`hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-lg border transition shrink-0 disabled:opacity-35 disabled:pointer-events-none ${surfaceBtnCls}`}
           title="تراجع"
-          aria-label="تراجع إلى الصفحة السابقة"
+          aria-label="تراجع"
         >
           <ArrowRight className="w-4 h-4" />
         </button>
 
-        {/* Secondary Desktop Navigation Cluster */}
-        <div className="hidden md:flex items-center gap-0.5 shrink-0">
-          <button
-            type="button"
-            disabled={!canGoForward}
-            onClick={() => onGoForward?.()}
-            className={`p-1.5 rounded-lg transition disabled:opacity-30 disabled:pointer-events-none ${
-              isLight ? 'text-[#444746] hover:bg-[#f1f3f4]' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-            title="تقدم"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate(urlInput)}
-            className="p-1.5 hover:bg-slate-800 rounded-lg transition text-slate-400 hover:text-white"
-            title="إعادة تحميل"
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('https://alaghalab.internal/dashboard')}
-            className="p-1.5 hover:bg-slate-800 rounded-lg transition text-slate-400 hover:text-white"
-            title="الرئيسية"
-          >
-            <Home className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Compact Tabs Counter & Switcher (replaces bulky second tab row) */}
-        <div className="relative shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowTabsDropdown((v) => !v)}
-            className="h-7 px-2 rounded-lg border border-slate-700/70 bg-slate-800/70 hover:bg-slate-700/80 text-slate-200 text-[11px] font-bold flex items-center gap-1 transition"
-            title="التبويبات المفتوحة"
-          >
-            <span className="font-mono min-w-[14px] text-center">{tabs.length}</span>
-          </button>
-          {showTabsDropdown && (
-            <>
-              <div
-                className="fixed inset-0 z-40"
-                onClick={() => setShowTabsDropdown(false)}
-              />
-              <div className="fixed sm:absolute top-11 sm:top-9 right-2 left-2 sm:left-auto sm:w-72 z-50 rounded-xl bg-[#0f172a] border border-slate-700 shadow-2xl p-1.5 space-y-1 max-h-72 overflow-y-auto">
-                <div className="flex items-center justify-between px-2 py-1 border-b border-slate-800">
-                  <span className="text-[11px] font-bold text-slate-300">
-                    التبويبات ({tabs.length})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onNewTab();
-                      setShowTabsDropdown(false);
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-[10.5px] font-bold flex items-center gap-1"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>جديد</span>
-                  </button>
-                </div>
-                {tabs.map((tab) => {
-                  const isActive = tab.id === activeTabId;
-                  return (
-                    <div
-                      key={tab.id}
-                      onClick={() => {
-                        onSelectTab(tab.id);
-                        setShowTabsDropdown(false);
-                      }}
-                      className={`flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11.5px] cursor-pointer transition ${
-                        isActive
-                          ? 'bg-sky-600/20 text-sky-300 border border-sky-500/40 font-semibold'
-                          : 'text-slate-300 hover:bg-slate-800/80'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          tab.isSleeping ? 'bg-amber-400' : 'bg-sky-400'
-                        }`}
-                      />
-                      <span className="truncate flex-1 text-right">{tab.title}</span>
-                      {tabs.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onCloseTab(tab.id);
-                          }}
-                          className="p-0.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
-                          title="إغلاق"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </div>
-
-        {/* Omnibox / Smart Search Bar */}
-        <form onSubmit={handleUrlSubmit} className="flex-1 min-w-[130px] max-w-2xl">
+        {/* Primary Wide Omnibox (rounded-full) with inline Search Engine Logo Dropdown + bidi-safe input */}
+        <form onSubmit={handleUrlSubmit} className="relative flex-1 min-w-0">
           <div
-            className={`h-9 flex items-center gap-1.5 rounded-full px-2.5 transition focus-within:ring-2 ${
+            className={`h-10 flex items-center gap-1.5 rounded-full px-2 border transition focus-within:ring-2 ${
               isLight
-                ? 'bg-[#edf1f5] border border-transparent focus-within:bg-white focus-within:border-[#dadce0] focus-within:ring-[#1a73e8]/25'
-                : 'bg-[#1e293b]/90 border border-slate-700/70 focus-within:ring-sky-500/50'
+                ? 'bg-[#F8FAFC] border-[#E2E8F0] focus-within:bg-[#FFFFFF] focus-within:border-[#2563EB] focus-within:ring-[#2563EB]/20'
+                : 'bg-[#1E293B] border-[#334155] focus-within:border-[#3B82F6] focus-within:ring-[#3B82F6]/25'
             }`}
           >
+            {/* Active Search Engine Selector Badge */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMoreMenu(false);
+                setShowTabsDropdown(false);
+                setShowEngineMenu((v) => !v);
+              }}
+              className="h-7 min-w-[28px] px-1.5 rounded-full text-white text-[11px] font-extrabold inline-flex items-center justify-center shrink-0 transition hover:opacity-90 shadow-xs"
+              style={{ backgroundColor: activeEngine.badgeBg }}
+              title={`محرك البحث النشط: ${activeEngine.labelAr} (اضغط للتبديل)`}
+              aria-label={`محرك البحث النشط: ${activeEngine.labelAr}`}
+            >
+              {activeEngine.shortMark}
+            </button>
+
             <button
               type="button"
               onClick={onOpenSecurityModal}
-              className={`p-0.5 rounded shrink-0 ${
-                isLight ? 'text-[#5f6368] hover:text-[#1e8e3e]' : 'text-emerald-400 hover:text-emerald-300'
-              }`}
-              title="فحص الأمان وعزل العمليات"
+              className="p-0.5 rounded-full shrink-0 text-[#059669] hover:bg-[#059669]/10 transition hidden xs:inline-flex"
+              title="فحص الأمان وعزل العمليات (HTTPS)"
             >
               <Lock className="w-3.5 h-3.5" />
             </button>
-            <input
+            <ImeSafeInput
+              inputRef={omniboxInputRef}
               type="text"
               value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
+              onValueChange={(nextVal) => setUrlInput(nextVal)}
               onFocus={(e) => {
                 if (onOpenSearchOverlay) {
                   e.currentTarget.blur();
@@ -356,210 +303,529 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
               onClick={() => {
                 if (onOpenSearchOverlay) onOpenSearchOverlay();
               }}
-              className={`flex-1 min-w-0 bg-transparent text-[13px] opacity-100 outline-none px-1 text-right cursor-pointer ${
+              className={`bidi-safe flex-1 min-w-0 bg-transparent text-[14px] font-normal outline-none px-1 cursor-pointer ${
                 isLight
-                  ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
-                  : 'text-slate-100 caret-sky-400 placeholder-slate-400'
+                  ? 'text-[#0F172A] caret-[#2563EB] placeholder-[#64748B]'
+                  : 'text-[#F8FAFC] caret-[#60A5FA] placeholder-[#94A3B8]'
               }`}
               dir="auto"
+              lang="ar"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
               spellCheck={false}
-              placeholder="ابحث أو اكتب رابطاً..."
+              placeholder={`ابحث في \u2066${activeEngine.labelAr}\u2069 أو اكتب رابطاً...`}
               readOnly={Boolean(onOpenSearchOverlay)}
             />
             <button
               type="submit"
-              className={`h-6 px-2 rounded-full text-[10px] font-bold flex items-center gap-1 shrink-0 transition ${
+              onClick={(e) => {
+                if (onOpenSearchOverlay) return;
+                e.preventDefault();
+                const liveVal = (omniboxInputRef.current?.value ?? urlInput).trim();
+                onNavigate(liveVal || activeTab?.url || '');
+              }}
+              className={`h-7 w-7 rounded-full inline-flex items-center justify-center shrink-0 transition ${
                 isLight
-                  ? 'bg-[#1a73e8] hover:bg-[#1765cc] text-white'
-                  : 'bg-sky-600 hover:bg-sky-500 text-white'
+                  ? 'text-[#475569] hover:bg-[#E2E8F0] hover:text-[#0F172A]'
+                  : 'text-[#CBD5E1] hover:bg-[#334155] hover:text-[#F8FAFC]'
               }`}
-              title="بحث"
+              title="تحديث أو انتقال"
+              aria-label="تحديث"
             >
-              <Search className="w-3 h-3" />
+              <RotateCw className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Search Engine Switcher Dropdown */}
+          {showEngineMenu && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setShowEngineMenu(false)}
+              />
+              <div
+                className={`absolute top-12 right-0 w-60 z-50 p-2 space-y-1 ${popoverCls}`}
+              >
+                <div
+                  className={`px-2.5 py-1.5 text-[11.5px] font-bold border-b mb-1 ${
+                    isLight ? 'text-[#475569] border-[#E2E8F0]' : 'text-[#CBD5E1] border-[#334155]'
+                  }`}
+                >
+                  اختر محرك البحث المباشر
+                </div>
+                {UNIFIED_SEARCH_ENGINES.map((eng) => {
+                  const selected = eng.id === activeEngine.id;
+                  return (
+                    <button
+                      key={eng.id}
+                      type="button"
+                      onClick={() => {
+                        onChangeSearchEngine?.(eng.id);
+                        setShowEngineMenu(false);
+                        const trimmed = urlInput.trim();
+                        const isQueryText =
+                          trimmed &&
+                          !/^https?:\/\//i.test(trimmed) &&
+                          !trimmed.includes('alaghalab.internal');
+                        if (onSearchWithEngine) {
+                          onSearchWithEngine(eng.id, isQueryText ? trimmed : '');
+                        } else if (isQueryText) {
+                          onNavigate(trimmed);
+                        }
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] transition border ${
+                        selected
+                          ? isLight
+                            ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#2563EB] font-bold'
+                            : 'bg-[#2563EB]/20 border-[#3B82F6]/50 text-[#93C5FD] font-bold'
+                          : isLight
+                          ? 'border-transparent text-[#0F172A] hover:bg-[#F1F5F9] font-medium'
+                          : 'border-transparent text-[#F8FAFC] hover:bg-[#334155] font-medium'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <span
+                          className="w-6 h-6 rounded-md text-white text-[10.5px] font-extrabold inline-flex items-center justify-center shrink-0"
+                          style={{ backgroundColor: eng.badgeBg }}
+                        >
+                          {eng.shortMark}
+                        </span>
+                        <span>{eng.labelAr}</span>
+                      </span>
+                      {selected && (
+                        <span className="text-[11px] font-bold">✓</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </form>
 
-        {/* Action Buttons Cluster — all in ONE clean line */}
-        <div className="flex items-center gap-1 shrink-0">
-          {/* New Tab (desktop quick add) */}
-          <button
-            type="button"
-            onClick={onNewTab}
-            className="hidden sm:inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-700/70 bg-slate-800/70 hover:bg-slate-700 text-slate-200 transition shrink-0"
-            title="تبويب جديد"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
+        {/* Core Controls Beside Omnibox: Shields + VPN + Tabs Counter + More (⋮) */}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Shields */}
+          {onChangeShields && (
+            <BraveShieldsPopover
+              activeUrl={activeTab?.url || 'https://webnova.browser'}
+              config={shieldsConfig}
+              onChange={onChangeShields}
+              theme={isPrivateMode ? 'dark' : theme}
+            />
+          )}
 
-          {/* VPN Tunnel */}
+          {/* VPN */}
           {onOpenVpnModal && (
             <button
               type="button"
               onClick={onOpenVpnModal}
               title={vpnEnabled ? 'VPN مشفر مفعّل' : 'تفعيل VPN'}
-              className={`h-7 px-1.5 sm:px-2 rounded-lg border text-[10px] font-bold inline-flex items-center gap-1 transition shrink-0 ${
+              className={`h-9 px-2.5 rounded-lg border text-[12px] font-bold inline-flex items-center gap-1 transition shrink-0 ${
                 vpnEnabled
-                  ? 'bg-emerald-950/70 text-emerald-300 border-emerald-600/60 hover:bg-emerald-900/70'
-                  : 'bg-slate-800/80 text-slate-400 border-slate-700/70 hover:text-slate-200'
+                  ? 'bg-[#059669] border-[#047857] text-white hover:bg-[#047857]'
+                  : surfaceBtnCls
               }`}
             >
-              <ShieldCheck className="w-3 h-3 shrink-0" />
-              <span className="font-mono">VPN</span>
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="font-mono hidden sm:inline">VPN</span>
             </button>
           )}
 
-          {/* Data Saver Mode Toggle */}
-          {onToggleDataSaver && (
+          {/* Tabs Counter & Switcher */}
+          <div className="relative shrink-0">
             <button
               type="button"
-              onClick={onToggleDataSaver}
-              title={
-                dataSaverEnabled
-                  ? 'وضع توفير البيانات: مفعّل (اضغط لإيقافه)'
-                  : 'تفعيل وضع توفير البيانات لتقليل استهلاك الإنترنت'
-              }
-              className={`h-7 px-1.5 sm:px-2 rounded-lg border text-[10px] font-bold inline-flex items-center gap-1 transition shrink-0 ${
-                dataSaverEnabled
-                  ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm'
-                  : 'bg-slate-800/80 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-              }`}
+              onClick={() => {
+                setShowMoreMenu(false);
+                setShowTabsDropdown((v) => !v);
+              }}
+              className={`h-9 min-w-[36px] px-2 rounded-lg border text-[12px] font-bold inline-flex items-center justify-center transition ${surfaceBtnCls}`}
+              title="التبويبات المفتوحة"
+              aria-label={`التبويبات المفتوحة: ${tabs.length}`}
             >
-              <Leaf className="w-3 h-3 shrink-0" />
-              <span className="hidden xl:inline">توفير</span>
+              <span className="font-mono">{tabs.length}</span>
             </button>
-          )}
-
-          {/* Day / Night Theme Toggle */}
-          {onToggleTheme && (
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              title={isLight ? 'التبديل إلى الوضع الليلي' : 'التبديل إلى الوضع النهاري'}
-              className={`h-7 w-7 rounded-lg border inline-flex items-center justify-center transition shrink-0 ${
-                isLight
-                  ? 'bg-amber-100 text-amber-700 border-amber-300 hover:bg-amber-200'
-                  : 'bg-slate-800/80 text-amber-300 border-slate-700/70 hover:bg-slate-700'
-              }`}
-            >
-              {isLight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-            </button>
-          )}
-
-          {/* Reader Mode (desktop) */}
-          <button
-            type="button"
-            onClick={onToggleReaderMode}
-            className={`hidden xl:inline-flex h-7 w-7 items-center justify-center rounded-lg border transition shrink-0 ${
-              isReaderMode
-                ? 'bg-amber-950/60 text-amber-400 border-amber-700/60'
-                : 'bg-slate-800/80 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-            }`}
-            title="وضع القراءة"
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Split View */}
-          <button
-            type="button"
-            onClick={onToggleSplitView}
-            className={`h-7 w-7 rounded-lg border inline-flex items-center justify-center transition shrink-0 ${
-              isSplitView
-                ? 'bg-sky-950/80 text-sky-400 border-sky-700/60'
-                : 'bg-slate-800/80 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-            }`}
-            title="العرض المنقسم"
-          >
-            <Columns className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Task Manager (desktop) */}
-          <button
-            type="button"
-            onClick={onOpenTaskManager}
-            className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-700/70 bg-slate-800/80 hover:bg-slate-700 text-cyan-400 transition shrink-0"
-            title="مدير العمليات"
-          >
-            <Cpu className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Downloads Drawer (desktop) */}
-          <button
-            type="button"
-            onClick={onToggleDownloads}
-            className={`hidden lg:inline-flex relative h-7 w-7 items-center justify-center rounded-lg border transition shrink-0 ${
-              showDownloads
-                ? 'bg-emerald-950/80 text-emerald-400 border-emerald-700/60'
-                : 'bg-slate-800/80 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-            }`}
-            title="مدير التحميلات"
-          >
-            <Download className="w-3.5 h-3.5" />
-            {activeDownloadsCount > 0 && (
-              <span className="absolute -top-1 -right-1 bg-emerald-500 text-black text-[9px] font-bold px-1 rounded-full leading-tight">
-                {activeDownloadsCount}
-              </span>
+            {showTabsDropdown && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowTabsDropdown(false)}
+                />
+                <div
+                  className={`fixed sm:absolute top-14 sm:top-11 left-2 right-2 sm:right-auto sm:left-0 sm:w-72 z-50 p-2 space-y-1.5 max-h-80 overflow-y-auto ${popoverCls}`}
+                >
+                  <div
+                    className={`flex items-center justify-between px-2 pb-2 border-b gap-1 ${
+                      isLight ? 'border-[#E2E8F0]' : 'border-[#334155]'
+                    }`}
+                  >
+                    <span className="text-[13px] font-bold">التبويبات ({tabs.length})</span>
+                    <div className="flex items-center gap-1.5">
+                      {onNewPrivateTab && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onNewPrivateTab();
+                            setShowTabsDropdown(false);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[12px] font-semibold flex items-center gap-1 transition"
+                        >
+                          <EyeOff className="w-3.5 h-3.5" />
+                          <span>خاصة</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onNewTab();
+                          setShowTabsDropdown(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[12px] font-semibold flex items-center gap-1 transition"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>جديد</span>
+                      </button>
+                    </div>
+                  </div>
+                  {tabs.map((tab) => {
+                    const isActive = tab.id === activeTabId;
+                    return (
+                      <div
+                        key={tab.id}
+                        onClick={() => {
+                          onSelectTab(tab.id);
+                          setShowTabsDropdown(false);
+                        }}
+                        className={`flex items-center gap-2 px-2.5 py-2 rounded-lg text-[13px] cursor-pointer transition border ${
+                          isActive
+                            ? isLight
+                              ? 'bg-[#EFF6FF] text-[#2563EB] border-[#BFDBFE] font-bold'
+                              : 'bg-[#2563EB]/20 text-[#93C5FD] border-[#3B82F6]/50 font-bold'
+                            : isLight
+                            ? 'border-transparent text-[#0F172A] hover:bg-[#F1F5F9]'
+                            : 'border-transparent text-[#F8FAFC] hover:bg-[#334155]'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            tab.isPrivate
+                              ? 'bg-violet-500'
+                              : tab.isSleeping
+                              ? 'bg-amber-400'
+                              : 'bg-[#2563EB]'
+                          }`}
+                        />
+                        <span className="bidi-safe truncate flex-1">{tab.title}</span>
+                        {tabs.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCloseTab(tab.id);
+                            }}
+                            className="p-1 rounded-lg hover:bg-rose-500/15 text-[#64748B] hover:text-rose-500 transition"
+                            title="إغلاق التبويب"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
-          </button>
+          </div>
 
-          {/* AI Assistant (desktop) */}
-          <button
-            type="button"
-            onClick={onToggleAI}
-            className={`hidden lg:inline-flex h-7 px-2 items-center gap-1 rounded-lg border text-[11px] font-bold transition shrink-0 ${
-              showAI
-                ? 'bg-gradient-to-r from-sky-600 to-indigo-600 text-white border-transparent'
-                : 'bg-indigo-950/60 text-indigo-300 border-indigo-800/60 hover:bg-indigo-900/60'
-            }`}
-            title="مساعد الذكاء الاصطناعي"
-          >
-            <Sparkles className="w-3 h-3 text-amber-300" />
-            <span className="hidden xl:inline">المساعد</span>
-          </button>
-
-          {/* Pin Toolbar Toggle */}
-          {onTogglePin && (
+          {/* More / Page Tools Menu (⋮) */}
+          <div className="relative shrink-0">
             <button
               type="button"
-              onClick={onTogglePin}
-              className={`h-7 w-7 rounded-lg border inline-flex items-center justify-center transition shrink-0 ${
-                isToolbarPinned
-                  ? isLight
-                    ? 'bg-[#e8f0fe] text-[#1a73e8] border-[#1a73e8]/40'
-                    : 'bg-sky-950/80 text-sky-400 border-sky-700/60'
-                  : 'bg-slate-800/80 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-              }`}
-              title={isToolbarPinned ? 'إلغاء تثبيت الشريط (يختفي تلقائياً عند التمرير)' : 'تثبيت الشريط العلوي'}
+              onClick={() => {
+                setShowTabsDropdown(false);
+                setShowMoreMenu((v) => !v);
+              }}
+              className={`h-9 w-9 rounded-lg border inline-flex items-center justify-center transition ${surfaceBtnCls}`}
+              title="المزيد وأدوات الصفحة"
+              aria-label="المزيد وأدوات الصفحة"
             >
-              {isToolbarPinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+              <MoreVertical className="w-4 h-4" />
             </button>
-          )}
+            {showMoreMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowMoreMenu(false)}
+                />
+                <div
+                  className={`fixed sm:absolute top-14 sm:top-11 left-2 sm:left-0 w-[calc(100vw-16px)] sm:w-64 z-50 p-2 space-y-1 max-h-[78vh] overflow-y-auto ${popoverCls}`}
+                >
+                  <div
+                    className={`px-3 py-1.5 text-[12px] font-bold border-b mb-1 ${
+                      isLight
+                        ? 'text-[#475569] border-[#E2E8F0]'
+                        : 'text-[#CBD5E1] border-[#334155]'
+                    }`}
+                  >
+                    أدوات الصفحة والمزيد
+                  </div>
 
-          {/* Hide Toolbar Button */}
-          {onToggleCollapse && (
-            <button
-              type="button"
-              onClick={onToggleCollapse}
-              className="h-7 w-7 rounded-lg border border-slate-700/70 bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white inline-flex items-center justify-center transition shrink-0"
-              title="إخفاء شريط الأدوات العلوي"
-            >
-              <ChevronUp className="w-3.5 h-3.5" />
-            </button>
-          )}
+                  {/* Navigation row inside menu */}
+                  <div className="grid grid-cols-3 gap-1.5 px-1 pb-1.5">
+                    <button
+                      type="button"
+                      disabled={!canGoBack}
+                      onClick={() => {
+                        onGoBack?.();
+                        setShowMoreMenu(false);
+                      }}
+                      className={`py-2 rounded-lg border flex flex-col items-center gap-0.5 text-[11px] font-medium disabled:opacity-35 transition ${surfaceBtnCls}`}
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                      <span>تراجع</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canGoForward}
+                      onClick={() => {
+                        onGoForward?.();
+                        setShowMoreMenu(false);
+                      }}
+                      className={`py-2 rounded-lg border flex flex-col items-center gap-0.5 text-[11px] font-medium disabled:opacity-35 transition ${surfaceBtnCls}`}
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>تقدم</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onNavigate('https://alaghalab.internal/dashboard');
+                        setShowMoreMenu(false);
+                      }}
+                      className={`py-2 rounded-lg border flex flex-col items-center gap-0.5 text-[11px] font-medium transition ${surfaceBtnCls}`}
+                    >
+                      <Home className="w-4 h-4" />
+                      <span>الرئيسية</span>
+                    </button>
+                  </div>
 
-          {/* Settings */}
-          <button
-            type="button"
-            onClick={onToggleSettings}
-            className="h-7 w-7 rounded-lg border border-slate-700/70 bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white inline-flex items-center justify-center transition shrink-0"
-            title="إعدادات المتصفح"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleReaderMode();
+                      setShowMoreMenu(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <BookOpen className="w-4 h-4 text-[#FB542B]" />
+                      <span>وضع القراءة السريعة (Speedreader)</span>
+                    </span>
+                    {isReaderMode && (
+                      <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#FB542B]/15 text-[#FB542B]">
+                        مفعّل
+                      </span>
+                    )}
+                  </button>
+
+                  {onToggleTheme && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleTheme();
+                        setShowMoreMenu(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        {isLight ? (
+                          <Moon className="w-4 h-4 text-[#2563EB]" />
+                        ) : (
+                          <Sun className="w-4 h-4 text-amber-400" />
+                        )}
+                        <span>{isLight ? 'تفعيل الوضع الليلي' : 'تفعيل الوضع النهاري'}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onToggleDataSaver && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleDataSaver();
+                        setShowMoreMenu(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Leaf className="w-4 h-4 text-[#059669]" />
+                        <span>توفير البيانات ومنع التتبع</span>
+                      </span>
+                      {dataSaverEnabled && (
+                        <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#059669]/15 text-[#059669]">
+                          نشط
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleSplitView();
+                      setShowMoreMenu(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Columns className="w-4 h-4 text-[#2563EB]" />
+                      <span>العرض المنقسم (Split View)</span>
+                    </span>
+                    {isSplitView && (
+                      <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#2563EB]/15 text-[#2563EB]">
+                        نشط
+                      </span>
+                    )}
+                  </button>
+
+                  {onNewPrivateTab && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onNewPrivateTab();
+                        setShowMoreMenu(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <EyeOff className="w-4 h-4 text-violet-500" />
+                        <span>نافذة خاصة (Private Window)</span>
+                      </span>
+                    </button>
+                  )}
+
+                  <div
+                    className={`my-1 border-t ${
+                      isLight ? 'border-[#E2E8F0]' : 'border-[#334155]'
+                    }`}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleDownloads();
+                      setShowMoreMenu(false);
+                    }}
+                    className={`hidden lg:flex ${menuItemCls}`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Download className="w-4 h-4 text-[#059669]" />
+                      <span>مدير التحميلات</span>
+                    </span>
+                    {activeDownloadsCount > 0 ? (
+                      <span className="text-[11px] font-bold px-1.5 py-0.5 rounded-full bg-[#059669] text-white">
+                        {activeDownloadsCount}
+                      </span>
+                    ) : showDownloads ? (
+                      <span className="text-[11px] text-[#475569]">مفتوح</span>
+                    ) : null}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleAI();
+                      setShowMoreMenu(false);
+                    }}
+                    className={`hidden lg:flex ${menuItemCls}`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Sparkles className="w-4 h-4 text-[#2563EB]" />
+                      <span>مساعد Leo AI</span>
+                    </span>
+                    {showAI && (
+                      <span className="text-[11px] text-[#2563EB] font-semibold">مفتوح</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenTaskManager();
+                      setShowMoreMenu(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Cpu className="w-4 h-4 text-cyan-500" />
+                      <span>مدير العمليات والموارد</span>
+                    </span>
+                  </button>
+
+                  {onTogglePin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onTogglePin();
+                        setShowMoreMenu(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        {isToolbarPinned ? (
+                          <Pin className="w-4 h-4 text-[#2563EB]" />
+                        ) : (
+                          <PinOff className="w-4 h-4 text-[#64748B]" />
+                        )}
+                        <span>{isToolbarPinned ? 'إلغاء تثبيت الشريط العلوي' : 'تثبيت الشريط العلوي'}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onToggleCollapse && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleCollapse();
+                        setShowMoreMenu(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <ChevronUp className="w-4 h-4 text-[#64748B]" />
+                        <span>إخفاء الشريط مؤقتاً</span>
+                      </span>
+                    </button>
+                  )}
+
+                  <div
+                    className={`my-1 border-t ${
+                      isLight ? 'border-[#E2E8F0]' : 'border-[#334155]'
+                    }`}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleSettings();
+                      setShowMoreMenu(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Settings className="w-4 h-4 text-[#2563EB]" />
+                      <span>إعدادات المتصفح</span>
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
     </header>
   );
-};
+});
+

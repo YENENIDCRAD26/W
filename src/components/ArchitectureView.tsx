@@ -17,6 +17,7 @@ import {
   BookOpen
 } from 'lucide-react';
 import { BrowserProcess } from '../types/browser';
+import { ImeSafeInput } from './ImeSafeInput';
 
 interface ArchitectureViewProps {
   processes: BrowserProcess[];
@@ -36,6 +37,7 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
   onNavigate,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const searchInputRef = React.useRef<HTMLInputElement>(null);
   const [showStatusCard, setShowStatusCard] = useState(true);
   const [showToast, setShowToast] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -50,8 +52,9 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (searchQuery.trim()) {
-      onNavigate(searchQuery.trim());
+    const liveVal = (searchInputRef.current?.value ?? searchQuery).trim();
+    if (liveVal) {
+      onNavigate(liveVal);
     }
   };
 
@@ -92,13 +95,15 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
         <form onSubmit={handleSearchSubmit} className="relative shadow-2xl">
           <div className="flex items-center gap-2 bg-[#131b2e] border border-slate-700/80 focus-within:border-sky-500 rounded-2xl px-3 py-2.5 transition">
             <Search className="w-4 h-4 text-sky-400 shrink-0" />
-            <input
+            <ImeSafeInput
+              inputRef={searchInputRef}
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onValueChange={(nextVal) => setSearchQuery(nextVal)}
               placeholder="ابحث في الويب أو أدخل رابطاً مباشراً..."
-              className="flex-1 bg-transparent text-xs sm:text-sm opacity-100 text-slate-100 caret-sky-400 placeholder-slate-400 outline-none text-right"
+              className="bidi-safe flex-1 bg-transparent text-xs sm:text-sm opacity-100 text-slate-100 caret-sky-400 placeholder-slate-400 outline-none"
               dir="auto"
+              lang="ar"
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="none"

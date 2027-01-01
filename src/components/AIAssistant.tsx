@@ -15,23 +15,30 @@ import {
   Cpu,
   HelpCircle,
   Globe,
-  ExternalLink
+  Trash2,
+  Wand2,
 } from 'lucide-react';
 import { ChatMessage } from '../types/browser';
+import { ImeSafeTextarea } from './ImeSafeInput';
 
 interface AIAssistantProps {
   chatHistory: ChatMessage[];
   onSendMessage: (message: string, mode: 'chat' | 'translate' | 'summarize' | 'search') => Promise<void>;
-  currentTabContent?: { title: string; body: string };
+  currentTabContent?: { title: string; body: string; url?: string };
+  onClearChat?: () => void;
+  onOpenUrl?: (url: string, title?: string) => void;
 }
 
 export const AIAssistant: React.FC<AIAssistantProps> = ({
   chatHistory,
   onSendMessage,
   currentTabContent,
+  onClearChat,
+  onOpenUrl,
 }) => {
   const [inputPrompt, setInputPrompt] = useState('');
-  const [activeMode, setActiveMode] = useState<'chat' | 'translate' | 'summarize' | 'search'>('search');
+  const [hasPromptText, setHasPromptText] = useState(false);
+  const [activeMode, setActiveMode] = useState<'chat' | 'translate' | 'summarize' | 'search'>('chat');
   const [isLoading, setIsLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
@@ -43,6 +50,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
   const timerRef = useRef<any>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
 
   // Auto-scroll chat
   useEffect(() => {
@@ -51,9 +59,12 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!inputPrompt.trim() || isLoading) return;
+    const rawVal = promptRef.current?.value ?? inputPrompt;
+    const message = rawVal.trim();
+    if (!message || isLoading) return;
 
-    const message = inputPrompt.trim();
+    if (promptRef.current) promptRef.current.value = '';
+    setHasPromptText(false);
     setInputPrompt('');
     setIsLoading(true);
     try {
@@ -162,88 +173,164 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     sendAudioForTranscription(file);
   };
 
-  const handleSummarizeCurrentPage = () => {
-    if (currentTabContent) {
-      setActiveMode('summarize');
-      const prompt = `لخص لي محتوى هذه الصفحة "${currentTabContent.title}":\n${currentTabContent.body}`;
-      setInputPrompt(prompt);
+  const handleQuickAction = async (mode: 'summarize' | 'translate' | 'chat', prompt: string) => {
+    if (isLoading) return;
+    setActiveMode(mode);
+    setIsLoading(true);
+    try {
+      await onSendMessage(prompt, mode);
+    } finally {
+      setIsLoading(false);
     }
   };
 
   return (
     <div className="flex flex-col h-full bg-[#0d1424] lg:border-r border-slate-800/80 w-full lg:w-80 xl:w-96 shrink-0 select-none text-right">
-      {/* Header */}
-      <div className="p-3.5 border-b border-slate-800/80 bg-[#0f172a]/90">
-        <div className="flex items-center justify-between mb-1">
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 rounded-lg bg-gradient-to-tr from-sky-500 to-indigo-600 text-white shadow-sm">
-              <Sparkles className="w-4 h-4 animate-spin-slow" />
+      {/* Leo AI Header */}
+      <div className="p-3.5 border-b border-slate-800/80 bg-[#0f172a]/90 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="p-1.5 rounded-lg bg-gradient-to-tr from-orange-500 to-rose-500 text-white shadow-sm shrink-0">
+              <Sparkles className="w-4 h-4" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-100 flex items-center gap-1.5">
-                <span>مساعد الذكاء الاصطناعي المدمج</span>
-                <span className="text-[10px] font-mono text-sky-400 bg-sky-950/80 px-1.5 py-0.5 rounded border border-sky-800/40">
-                  AI
-                </span>
+                <span>Leo AI</span>
+                <span className="text-[10px] font-medium text-orange-300">مساعد التصفح الذكي</span>
               </h2>
-              <p className="text-[11px] text-slate-400">
-                Alaghalab_mazanweep مساعد | متصل - معالجة محلية وسحابية
-              </p>
+              {currentTabContent?.title && (
+                <p className="text-[10.5px] text-slate-400 truncate">
+                  الصفحة الحالية: {currentTabContent.title}
+                </p>
+              )}
             </div>
           </div>
+          {onClearChat && (
+            <button
+              type="button"
+              onClick={onClearChat}
+              title="مسح سجل المحادثات المحلية"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* One-Click Contextual Leo AI Actions */}
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() =>
+              void handleQuickAction(
+                'summarize',
+                `لخّص الصفحة الحالية "${currentTabContent?.title || 'هذه الصفحة'}" في نقاط واضحة ومركّزة.`
+              )
+            }
+            className="px-2.5 py-1.5 rounded-lg bg-indigo-950/70 hover:bg-indigo-900/70 border border-indigo-700/50 text-[11px] font-semibold text-indigo-200 flex items-center justify-center gap-1 transition disabled:opacity-50"
+          >
+            <FileText className="w-3 h-3 shrink-0" />
+            <span className="truncate">تلخيص الصفحة</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => {
+              setActiveMode('chat');
+              setInputPrompt(`اشرح لي أبرز النقاط في "${currentTabContent?.title || 'هذه الصفحة'}" `);
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-sky-950/70 hover:bg-sky-900/70 border border-sky-700/50 text-[11px] font-semibold text-sky-200 flex items-center justify-center gap-1 transition"
+          >
+            <HelpCircle className="w-3 h-3 shrink-0" />
+            <span className="truncate">اسأل عن المحتوى</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() =>
+              void handleQuickAction(
+                'translate',
+                `ترجم محتوى الصفحة الحالية "${currentTabContent?.title || ''}" إلى العربية (أو الإنجليزية إن كان عربياً): ${
+                  (currentTabContent?.body || '').slice(0, 700) || currentTabContent?.title || ''
+                }`
+              )
+            }
+            className="px-2.5 py-1.5 rounded-lg bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-700/50 text-[11px] font-semibold text-cyan-200 flex items-center justify-center gap-1 transition disabled:opacity-50"
+          >
+            <Languages className="w-3 h-3 shrink-0" />
+            <span className="truncate">ترجمة المحتوى</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() =>
+              void handleQuickAction(
+                'translate',
+                `أعد صياغة محتوى الصفحة الحالية بأسلوب عربي مبسط وواضح: ${
+                  (currentTabContent?.body || '').slice(0, 700) || currentTabContent?.title || ''
+                }`
+              )
+            }
+            className="px-2.5 py-1.5 rounded-lg bg-orange-950/60 hover:bg-orange-900/60 border border-orange-700/50 text-[11px] font-semibold text-orange-200 flex items-center justify-center gap-1 transition disabled:opacity-50"
+          >
+            <Wand2 className="w-3 h-3 shrink-0" />
+            <span className="truncate">إعادة صياغة</span>
+          </button>
         </div>
 
         {/* Quick Mode Filter Chips */}
-        <div className="flex flex-wrap items-center gap-1.5 mt-3">
+        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-800/70">
           <button
-            onClick={() => setActiveMode('search')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
-              activeMode === 'search'
-                ? 'bg-sky-600 text-white shadow-sm'
-                : 'bg-slate-800/80 text-slate-300 hover:text-white'
-            }`}
-          >
-            <Globe className="w-3 h-3" />
-            <span>بحث الويب الحي</span>
-          </button>
-
-          <button
-            onClick={() => setActiveMode('translate')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
-              activeMode === 'translate'
-                ? 'bg-cyan-600 text-white shadow-sm'
-                : 'bg-slate-800/80 text-slate-300 hover:text-white'
-            }`}
-          >
-            <Languages className="w-3 h-3" />
-            <span>ترجمة فورية</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setActiveMode('summarize');
-              handleSummarizeCurrentPage();
-            }}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
-              activeMode === 'summarize'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'bg-slate-800/80 text-slate-300 hover:text-white'
-            }`}
-          >
-            <FileText className="w-3 h-3" />
-            <span>تلخيص المقالات</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveMode('chat')}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
+            className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition flex items-center gap-1 ${
               activeMode === 'chat'
-                ? 'bg-emerald-600 text-white shadow-sm'
+                ? 'bg-emerald-600 text-white'
                 : 'bg-slate-800/80 text-slate-300 hover:text-white'
             }`}
           >
             <HelpCircle className="w-3 h-3" />
-            <span>إجابة الاستفسارات</span>
+            <span>محادثة الصفحة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('search')}
+            className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition flex items-center gap-1 ${
+              activeMode === 'search'
+                ? 'bg-sky-600 text-white'
+                : 'bg-slate-800/80 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Globe className="w-3 h-3" />
+            <span>بحث الويب</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('translate')}
+            className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition flex items-center gap-1 ${
+              activeMode === 'translate'
+                ? 'bg-cyan-600 text-white'
+                : 'bg-slate-800/80 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Languages className="w-3 h-3" />
+            <span>ترجمة / صياغة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveMode('summarize')}
+            className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition flex items-center gap-1 ${
+              activeMode === 'summarize'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-slate-800/80 text-slate-300 hover:text-white'
+            }`}
+          >
+            <FileText className="w-3 h-3" />
+            <span>تلخيص</span>
           </button>
         </div>
       </div>
@@ -293,16 +380,15 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {msg.sources.slice(0, 5).map((src, idx) => (
-                        <a
+                        <button
                           key={`${src.url}-${idx}`}
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          type="button"
+                          onClick={() => onOpenUrl?.(src.url, src.title)}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-sky-300 max-w-full truncate transition"
                         >
-                          <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          <Globe className="w-2.5 h-2.5 shrink-0" />
                           <span className="truncate max-w-[160px]">{src.title || src.domain}</span>
-                        </a>
+                        </button>
                       ))}
                     </div>
                   </div>
@@ -377,16 +463,22 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
       {/* Input Form */}
       <div className="p-3 border-t border-slate-800/80 bg-[#0f172a]">
         <form onSubmit={handleSubmit} className="relative">
-          <textarea
+          <ImeSafeTextarea
+            textareaRef={promptRef}
             rows={2}
             value={inputPrompt}
-            onChange={(e) => setInputPrompt(e.target.value)}
+            onValueChange={(nextVal) => setInputPrompt(nextVal)}
+            onPresenceChange={(hasText) => setHasPromptText(hasText)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                handleSubmit();
+                void handleSubmit();
               }
             }}
+            dir="auto"
+            lang="ar"
+            autoComplete="off"
+            autoCorrect="off"
             placeholder={
               activeMode === 'search'
                 ? 'ابحث في الويب بشكل مباشر...'
@@ -396,7 +488,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
                 ? 'الصق نصاً أو مقالاً لتلخيصه...'
                 : 'اسأل الذكاء الاصطناعي أو اطلب ترجمة...'
             }
-            className="w-full bg-[#1e293b]/90 border border-slate-700/70 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 resize-none transition"
+            className="bidi-safe w-full bg-[#1e293b]/90 border border-slate-700/70 rounded-xl px-3 py-2 text-xs text-slate-100 caret-sky-400 placeholder-slate-500 focus:outline-none focus:border-sky-500 resize-none transition"
           />
 
           <div className="flex items-center justify-between mt-1.5 pt-1">
@@ -436,7 +528,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
             {/* Send Button */}
             <button
               type="submit"
-              disabled={isLoading || !inputPrompt.trim()}
+              disabled={isLoading || (!inputPrompt.trim() && !hasPromptText)}
               className="px-3.5 py-1.5 bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 disabled:opacity-40 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
             >
               <span>أرسل</span>

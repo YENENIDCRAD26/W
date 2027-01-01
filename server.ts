@@ -93,6 +93,8 @@ const mediaAssetCache = new BoundedTtlCache<{ buf: Buffer; contentType: string }
 const cssAssetCache = new BoundedTtlCache<{ css: string; contentType: string }>(300);
 const dohCache = new BoundedTtlCache<string>(500);
 const serpResponseCache = new BoundedTtlCache<Record<string, any>>(400);
+const suggestResponseCache = new BoundedTtlCache<string[]>(500);
+const inFlightSerpRequests = new Map<string, Promise<Record<string, any>>>();
 const translationCache = new BoundedTtlCache<string>(1000);
 
 // Pooled Keep-Alive agents eliminate repeated TCP+TLS handshakes during search and browsing
@@ -839,6 +841,9 @@ interface ActiveVpnSession {
   lastHost: string | null;
   lastResolvedIp: string | null;
   lastHandshakeLatencyMs: number | null;
+  proxyRouting: boolean;
+  sendPrivacyHeaders: boolean;
+  preventWebRtcLeak: boolean;
 }
 
 const vpnSession: ActiveVpnSession = {
@@ -854,6 +859,9 @@ const vpnSession: ActiveVpnSession = {
   lastHost: null,
   lastResolvedIp: null,
   lastHandshakeLatencyMs: null,
+  proxyRouting: true,
+  sendPrivacyHeaders: true,
+  preventWebRtcLeak: true,
 };
 
 function recordVpnTunnelActivity(
@@ -1311,6 +1319,15 @@ app.post('/api/vpn/connect', async (req, res) => {
   vpnSession.route = route;
   vpnSession.region = regionProfile.id;
   vpnSession.lastHandshakeLatencyMs = handshakeLatencyMs;
+  if (typeof req.body?.proxyRouting === 'boolean') {
+    vpnSession.proxyRouting = req.body.proxyRouting;
+  }
+  if (typeof req.body?.sendPrivacyHeaders === 'boolean') {
+    vpnSession.sendPrivacyHeaders = req.body.sendPrivacyHeaders;
+  }
+  if (typeof req.body?.preventWebRtcLeak === 'boolean') {
+    vpnSession.preventWebRtcLeak = req.body.preventWebRtcLeak;
+  }
   if (handshakeIp) {
     vpnSession.lastHost = 'www.bing.com';
     vpnSession.lastResolvedIp = handshakeIp;
@@ -1340,7 +1357,49 @@ app.post('/api/vpn/disconnect', (_req, res) => {
   });
 });
 
-// Real live connectivity & unblock tester through the chosen global DoH server and gateway route
+// Real live encrypted DoH lookup endpoint (JSON API / RFC 8484 Wire)
+app.get('/api/vpn/doh-resolve', async (req, res) => {
+  const rawHost = typeof req.query.host === 'string' ? req.query.host.trim() : '';
+  const cleanedHost = rawHost.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim().toLowerCase();
+  if (!cleanedHost || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanedHost) || cleanedHost.length > 253) {
+    return res.status(400).json({ ok: false, error: 'أدخل اسم نطاق صالحاً مثل example.com' });
+  }
+  const dohProvider = normalizeDohProvider(req.query.doh);
+  const t0 = Date.now();
+  try {
+    const dohRes = await resolveViaDoH(cleanedHost, dohProvider);
+    const latencyMs = Math.max(1, Date.now() - t0);
+    if (!dohRes || !dohRes.ip) {
+      return res.json({
+        ok: false,
+        host: cleanedHost,
+        dohProvider,
+        latencyMs,
+        error: 'لم يُرجع خادم DoH عنوان IP لهذا النطاق',
+      });
+    }
+    return res.json({
+      ok: true,
+      host: cleanedHost,
+      ip: dohRes.ip,
+      serverId: dohRes.serverId,
+      serverNameAr: dohRes.serverNameAr,
+      countryAr: dohRes.countryAr,
+      latencyMs,
+      protocol: GLOBAL_DOH_MAP.get(dohRes.serverId)?.protocol || 'json',
+    });
+  } catch (err: any) {
+    return res.json({
+      ok: false,
+      host: cleanedHost,
+      dohProvider,
+      latencyMs: Math.max(1, Date.now() - t0),
+      error: err?.message || 'تعذر حل النطاق عبر DoH',
+    });
+  }
+});
+
+// Real live connectivity & unblock tester through the chosen global DoH server, gateway route, and optional free Web Proxy fallback
 app.get('/api/vpn/probe-target', async (req, res) => {
   const rawInput = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   if (!rawInput || rawInput.length > 500) {
@@ -1349,6 +1408,10 @@ app.get('/api/vpn/probe-target', async (req, res) => {
   const normalizedUrl = /^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`;
   const dohProvider = normalizeDohProvider(req.query.doh);
   const route = normalizeConnectionRoute(req.query.route);
+  const allowProxyFallback =
+    req.query.proxyRouting === '1' ||
+    req.query.proxyRouting === 'true' ||
+    (req.query.proxyRouting == null && vpnSession.proxyRouting);
 
   let parsed: URL;
   try {
@@ -1371,6 +1434,7 @@ app.get('/api/vpn/probe-target', async (req, res) => {
       safeSearchOff: true,
       route,
       doh: dohProvider,
+      sendPrivacyHeaders: vpnSession.sendPrivacyHeaders,
     });
     const latencyMs = Math.max(1, Date.now() - start);
     const status = fetched.response.status;
@@ -1387,8 +1451,56 @@ app.get('/api/vpn/probe-target', async (req, res) => {
       dohNameAr: dohRes?.serverNameAr || (dohProvider === 'system' ? 'نظام الخادم' : dohProvider),
       dohCountryAr: dohRes?.countryAr || 'عالمي',
       https: fetched.finalUrl.startsWith('https://'),
+      viaProxy: false,
+      privacyHeadersSent: vpnSession.sendPrivacyHeaders,
     });
   } catch (err: any) {
+    // Optional Free Web Proxy Fallback (AllOrigins / Jina Open Reader Gateway)
+    if (allowProxyFallback) {
+      const proxyCandidates: Array<{ name: string; url: string }> = [
+        { name: 'AllOrigins CORS Proxy', url: `https://api.allorigins.win/raw?url=${encodeURIComponent(parsed.toString())}` },
+        { name: 'Jina Open Reader Gateway', url: `https://r.jina.ai/${parsed.toString()}` },
+      ];
+      for (const cand of proxyCandidates) {
+        try {
+          const pStart = Date.now();
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const pRes = await fetch(cand.url, {
+            method: 'GET',
+            headers: {
+              Accept: 'text/html,text/plain,*/*',
+              DNT: '1',
+              'Sec-GPC': '1',
+            },
+            signal: controller.signal,
+          }).finally(() => clearTimeout(timer));
+          if (pRes.ok) {
+            return res.json({
+              ok: true,
+              reachable: true,
+              url: parsed.toString(),
+              finalUrl: parsed.toString(),
+              proxyUrl: cand.url,
+              proxyGateway: cand.name,
+              viaProxy: true,
+              host: parsed.hostname,
+              status: pRes.status,
+              latencyMs: Math.max(1, Date.now() - pStart),
+              resolvedIp: dohRes?.ip || validatedTarget.resolvedIp || null,
+              dohProvider: dohRes?.serverId || dohProvider,
+              dohNameAr: dohRes?.serverNameAr || dohProvider,
+              dohCountryAr: dohRes?.countryAr || 'عالمي',
+              https: true,
+              privacyHeadersSent: vpnSession.sendPrivacyHeaders,
+            });
+          }
+        } catch {
+          // try next public proxy gateway
+        }
+      }
+    }
+
     return res.json({
       ok: true,
       reachable: false,
@@ -1402,24 +1514,36 @@ app.get('/api/vpn/probe-target', async (req, res) => {
       dohNameAr: dohRes?.serverNameAr || dohProvider,
       dohCountryAr: dohRes?.countryAr || 'عالمي',
       https: parsed.protocol === 'https:',
+      viaProxy: false,
+      privacyHeadersSent: vpnSession.sendPrivacyHeaders,
       error: err?.message || 'تعذر الوصول إلى الموقع عبر المسار الحالي',
     });
   }
 });
 
-// Real-time Google Search Autocomplete suggestions endpoint
+// Real-time Google Search Autocomplete suggestions endpoint (LRU-cached, fast timeout)
 app.get('/api/search/suggest', async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   if (!q) {
     return res.json({ query: '', suggestions: [] });
   }
 
+  const cacheKey = q.toLowerCase();
+  const cached = suggestResponseCache.get(cacheKey);
+  if (cached) {
+    res.setHeader('X-Cache', 'HIT');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.json({ query: q, suggestions: cached });
+  }
+
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  req.once('close', onClose);
+  const timer = setTimeout(() => controller.abort(), 1800);
   try {
     const hasArabic = /[\u0600-\u06FF]/.test(q);
     const hl = hasArabic ? 'ar' : 'en';
     const url = `https://suggestqueries.google.com/complete/search?client=firefox&hl=${hl}&q=${encodeURIComponent(q)}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
     const response = await fetch(url, {
       signal: controller.signal,
       headers: {
@@ -1427,7 +1551,6 @@ app.get('/api/search/suggest', async (req, res) => {
         Accept: 'application/json',
       },
     });
-    clearTimeout(timer);
 
     if (!response.ok) {
       return res.json({ query: q, suggestions: [] });
@@ -1438,9 +1561,17 @@ app.get('/api/search/suggest', async (req, res) => {
       ? data[1].filter((item: unknown) => typeof item === 'string').slice(0, 8)
       : [];
 
+    if (suggestions.length > 0) {
+      suggestResponseCache.set(cacheKey, suggestions, 10 * 60 * 1000);
+    }
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.json({ query: q, suggestions });
   } catch {
-    res.json({ query: q, suggestions: [] });
+    if (!res.headersSent) res.json({ query: q, suggestions: [] });
+  } finally {
+    clearTimeout(timer);
+    req.off('close', onClose);
   }
 });
 
@@ -2489,6 +2620,7 @@ async function safeFetchExternal(
     contentType?: string;
     doh?: DohProviderId;
     region?: string;
+    sendPrivacyHeaders?: boolean;
   }
 ): Promise<{ response: NodeHttpResponse; finalUrl: string }> {
   const safeSearchOff = options?.safeSearchOff !== false;
@@ -2581,6 +2713,10 @@ async function safeFetchExternal(
         'Sec-Fetch-Site': 'none',
         'Sec-Fetch-User': '?1',
       };
+      if (options?.sendPrivacyHeaders ?? vpnSession.sendPrivacyHeaders) {
+        headers.DNT = '1';
+        headers['Sec-GPC'] = '1';
+      }
       if (currentMethod === 'POST') {
         if (currentContentType) {
           headers['Content-Type'] = currentContentType;
@@ -2773,6 +2909,30 @@ img, video, canvas, iframe, table, pre, embed, object {
   [class*="sidebar"], aside {
     max-width: 100% !important;
   }
+}
+/* Clean Search Engine Results: hide Bing Wallpaper, app-install banners, popups & ad blocks */
+#bgDiv, #bgLink, .hp_body .img_cont, .hp_top_cover, .img_uhd, .vs_cont,
+#b_hp_promo, #bnp_container, .bnp_rich_div, .bnp_dlog, .bnp_btn_accept,
+.b_bing_wallpaper, [aria-label*="Wallpaper" i], [href*="bingwallpaper" i],
+.bottom_row .scroll_cont, .musCardCont, #id_mobile, .mobile-upsell,
+#b_notificationContainer_bop, .s-mobile-app-banner, .js-badge-promo,
+.distribution__item, .badge-link, .b_ad, .b_adTop, .b_adBottom,
+.b_msg, .m-ad, .serp-ad, .organic__ad {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+}
+body.b_hp, .hp_body, .hp_cont {
+  background-image: none !important;
+  background-color: ${darkMode ? '#0b0f19' : '#ffffff'} !important;
+}
+.hp_body .sbox, .b_searchboxForm {
+  position: relative !important;
+  z-index: 50 !important;
+  visibility: visible !important;
+  opacity: 1 !important;
 }
 h1 img, h2 img, header img, .ahmia-home-logo img {
   max-width: 100% !important;
@@ -4493,9 +4653,36 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
 
       if (!studioScrollBound) {
         studioScrollBound = true;
+        var lastScrollDirY = window.scrollY || document.documentElement.scrollTop || 0;
+        var lastSentScrollDir = '';
         window.addEventListener('scroll', function() {
           if (studioScrollTimer) clearTimeout(studioScrollTimer);
           studioScrollTimer = setTimeout(pickCenteredVideoStudioTarget, 180);
+          try {
+            var curY = window.scrollY || document.documentElement.scrollTop || 0;
+            var deltaY = curY - lastScrollDirY;
+            if (curY < 24 && lastSentScrollDir !== 'up') {
+              lastSentScrollDir = 'up';
+              lastScrollDirY = curY;
+              if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: 'webnova-scroll-dir', dir: 'up' }, '*');
+              }
+            } else if (deltaY > 18 && curY > 60 && lastSentScrollDir !== 'down') {
+              lastSentScrollDir = 'down';
+              lastScrollDirY = curY;
+              if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: 'webnova-scroll-dir', dir: 'down' }, '*');
+              }
+            } else if (deltaY < -12 && lastSentScrollDir !== 'up') {
+              lastSentScrollDir = 'up';
+              lastScrollDirY = curY;
+              if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: 'webnova-scroll-dir', dir: 'up' }, '*');
+              }
+            } else if (Math.abs(deltaY) > 20) {
+              lastScrollDirY = curY;
+            }
+          } catch (e) {}
         }, { passive: true });
       }
 
@@ -4793,19 +4980,23 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
       if (typeof MutationObserver !== 'undefined' && document.body) {
         var moTimer = null;
         var mediaTimer = null;
+        var adTimer = null;
         var mo = new MutationObserver(function() {
-          applyManualAdBlacklist();
+          if (adTimer) clearTimeout(adTimer);
+          adTimer = setTimeout(applyManualAdBlacklist, 500);
           if (mediaTimer) clearTimeout(mediaTimer);
           mediaTimer = setTimeout(function() {
             promoteLazyMediaNodes();
-            setupVideoStudioScrollAutoPlay();
             extractAndSendPageMedia(false);
-          }, 900);
+          }, 1200);
           if (!TRANSLATE_ACTIVE) return;
           if (moTimer) clearTimeout(moTimer);
-          moTimer = setTimeout(translateLivePageToArabic, 450);
+          moTimer = setTimeout(translateLivePageToArabic, 600);
         });
         mo.observe(document.body, { childList: true, subtree: true });
+        setTimeout(function() {
+          try { if (!TRANSLATE_ACTIVE) mo.disconnect(); } catch (e) {}
+        }, 15000);
       }
       window.parent.postMessage({ type: 'alaghalab-loaded', url: BASE_URL, title: document.title || '' }, '*');
     } catch (e) {}
@@ -5237,10 +5428,6 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
         if (inp.getAttribute('data-alaghalab-ime') === '1') continue;
         inp.setAttribute('data-alaghalab-ime', '1');
         inp.setAttribute('dir', 'auto');
-        inp.setAttribute('autocomplete', 'off');
-        inp.setAttribute('autocorrect', 'off');
-        inp.setAttribute('autocapitalize', 'none');
-        inp.setAttribute('spellcheck', 'false');
         inp.setAttribute('enterkeyhint', 'search');
         inp.addEventListener('compositionstart', function() { this.dataset.alaghalabComposing = '1'; }, true);
         inp.addEventListener('compositionend', function() { this.dataset.alaghalabComposing = '0'; }, true);
@@ -5277,32 +5464,31 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
   }
   if (typeof MutationObserver !== 'undefined') {
     try {
+      var bannerDebounce = null;
       var bannerObs = new MutationObserver(function() {
-        purgeCookieBannersAndEnhanceSearch();
-        dismissBlockingOverlaysNow();
+        if (bannerDebounce) return;
+        bannerDebounce = setTimeout(function() {
+          bannerDebounce = null;
+          purgeCookieBannersAndEnhanceSearch();
+          dismissBlockingOverlaysNow();
+        }, 650);
       });
-      bannerObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+      bannerObs.observe(document.documentElement, { childList: true, subtree: true });
+      // Disconnect automatically after initial hydration to keep CPU/memory near zero
+      setTimeout(function() {
+        try { bannerObs.disconnect(); } catch (e) {}
+      }, 10000);
     } catch (e) {}
   }
-  // Periodic watchdog to ensure blocking overlays, modals, and blur filters never reappear
-  setInterval(function() {
-    try {
-      purgeCookieBannersAndEnhanceSearch();
-      dismissBlockingOverlaysNow();
-      // Auto-click age gate / verification buttons if present
-      var ageBtnRE = /^(أنا أكبر من 18 عاما|أنا أكبر من 18 عاماً|أنا أكبر من ١٨ عاماً|i am 18 or older|i am 18|enter|أدخل|دخول|موافق|agree|i agree|continue|المتابعة)$/i;
-      var clickable = document.querySelectorAll('button, [role="button"], a, input[type="submit"]');
-      for (var i = 0; i < clickable.length; i++) {
-        var el = clickable[i];
-        if (!el || el.offsetParent === null) continue;
-        var txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-        if (ageBtnRE.test(txt)) {
-          el.click();
-          break;
-        }
-      }
-    } catch (e) {}
-  }, 1800);
+  // One-shot cleanup passes instead of an infinite setInterval watchdog
+  [900, 2800].forEach(function(delayMs) {
+    setTimeout(function() {
+      try {
+        purgeCookieBannersAndEnhanceSearch();
+        dismissBlockingOverlaysNow();
+      } catch (e) {}
+    }, delayMs);
+  });
 })();
 </script>`;
 
@@ -5322,6 +5508,12 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
   cleaned = cleaned
     .replace(/<link[^>]+href=["']data:text\/css;[^"']*["'][^>]*>/gi, '')
     .replace(/<div[^>]+id=["']warning["'][^>]*>[\s\S]*?<\/div>/gi, '');
+
+  // Strip heavy third-party ad & tracking scripts server-side for dramatically lower CPU/RAM usage (keeps 100% of real content intact)
+  cleaned = cleaned.replace(
+    /<script\b[^>]*\bsrc=["'][^"']*(googlesyndication|doubleclick|googletagmanager|google-analytics|adsbygoogle|connect\.facebook\.net|analytics\.tiktok|taboola|outbrain|criteo|popads|adnxs|mc\.yandex\.ru|hotjar|clarity\.ms|scorecardresearch|quantserve|amazon-adsystem|rubiconproject|pubmatic|openx|adservice\.google|mgid|revcontent|yandex\.ru\/ads|popcash|propellerads|exoclick|juicyads|trafficjunky|pagead2|adsterra|clickadu|hilltopads)[^"']*["'][^>]*>[\s\S]*?<\/script>/gi,
+    ''
+  );
 
   const buildAssetProxy = (absUrl: string) =>
     `${normalizedProxyOrigin}/api/asset?url=${encodeURIComponent(absUrl)}${refQs}`;
@@ -5381,8 +5573,11 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
   cleaned = cleaned.replace(/<link\b[^>]*>/gi, (tag) => {
     const relVal = getAttr(tag, 'rel').toLowerCase();
     const asVal = getAttr(tag, 'as').toLowerCase();
+    const mediaVal = getAttr(tag, 'media').toLowerCase();
+    const onloadVal = getAttr(tag, 'onload').toLowerCase();
     const isStylesheet = /\bstylesheet\b/.test(relVal);
     const isPreloadStyle = /\bpreload\b/.test(relVal) && asVal === 'style';
+    const isAsyncPrintStyle = isStylesheet && mediaVal === 'print' && onloadVal.includes('media');
     if (!isStylesheet && !isPreloadStyle) return tag;
     const rawHref = getAttr(tag, 'href');
     if (!rawHref || rawHref.startsWith('data:') || rawHref.includes('/api/asset?')) return tag;
@@ -5394,6 +5589,10 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
       if (isPreloadStyle) {
         updated = setAttr(updated, 'rel', 'stylesheet');
         updated = removeAttr(updated, 'as');
+        updated = removeAttr(updated, 'onload');
+      }
+      if (isAsyncPrintStyle) {
+        updated = setAttr(updated, 'media', 'all');
         updated = removeAttr(updated, 'onload');
       }
       updated = setAttr(updated, 'href', buildAssetProxy(absCss));
@@ -5424,7 +5623,8 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
       if (!getAttr(updated, 'data-alaghalab-orig')) {
         updated = setAttr(updated, 'data-alaghalab-orig', absImg);
       }
-      updated = removeAttr(updated, 'loading');
+      updated = setAttr(updated, 'loading', 'lazy');
+      updated = setAttr(updated, 'decoding', 'async');
     }
     const rawSrcset = getAttr(updated, 'srcset');
     if (rawSrcset) {
@@ -5452,6 +5652,19 @@ a.gb_Aa span, a.gb_Vd span, a.gb_Zd span, a.gb_Oa span, .gb_4d span {
     const absSrc = resolveExternalMedia(src);
     if (absSrc && !isStreamingManifest(absSrc)) {
       updated = setAttr(updated, 'src', buildMediaProxy(absSrc));
+    }
+    if (!getAttr(updated, 'preload')) {
+      updated = setAttr(updated, 'preload', 'none');
+    }
+    updated = removeAttr(updated, 'autoplay');
+    return updated;
+  });
+
+  // Ensure nested iframes lazy-load so heavy pages never freeze the browser
+  cleaned = cleaned.replace(/<iframe\b[^>]*>/gi, (tag) => {
+    let updated = tag;
+    if (!getAttr(updated, 'loading')) {
+      updated = setAttr(updated, 'loading', 'lazy');
     }
     return updated;
   });
@@ -6859,6 +7072,7 @@ app.all('/api/browse', async (req, res) => {
         res.removeHeader('Cross-Origin-Resource-Policy');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('X-Cache', 'HIT');
+        res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
         res.setHeader('X-Alaghalab-DoH', dohProvider);
         return res.status(cached.status).send(cached.html);
       }
@@ -6980,6 +7194,32 @@ app.all('/api/browse', async (req, res) => {
     if (directViewerHtml) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.status(200).send(directViewerHtml);
+    }
+
+    // Smart RSS / Atom / XML feed parser: render structured interactive article cards instead of raw XML
+    const ctLower = contentType.toLowerCase();
+    const looksLikeFeedUrl =
+      /\/rss(\/|$|\?)|\/feed(\/|$|\?)|\.(rss|xml|atom)(\?|$)|[?&](format|output|alt)=(rss|atom|xml)\b/i.test(result.finalUrl);
+    if (
+      looksLikeFeedUrl ||
+      ctLower.includes('rss+xml') ||
+      ctLower.includes('atom+xml') ||
+      ctLower.includes('application/xml') ||
+      ctLower.includes('text/xml')
+    ) {
+      const xmlText = await decodeResponseHtml(result.response);
+      if (/<(rss|feed|rdf:rdf|channel|entry)\b/i.test(xmlText.slice(0, 3000))) {
+        const renderedFeed = renderInteractiveRssHtmlServer(xmlText, result.finalUrl, lang);
+        if (renderedFeed) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'public, max-age=180');
+          return res.status(200).send(renderedFeed);
+        }
+      }
+      if (!ctLower.includes('text/html') && !ctLower.includes('application/xhtml+xml')) {
+        res.setHeader('Content-Type', contentType);
+        return res.status(result.response.status).send(xmlText);
+      }
     }
 
     // If a search request (e.g. ahmia.fi/search/?q=...) got redirected back to homepage discarding the query, render live unrestricted results immediately
@@ -7232,15 +7472,202 @@ app.all('/api/browse', async (req, res) => {
   }
 });
 
-// Article Reader Mode Extractor (/api/reader?url=...&lang=ar|en|auto) with charset & direction detection
+// Server-side Smart RSS/Atom XML parser & interactive HTML renderer (used by /api/browse)
+function renderInteractiveRssHtmlServer(rawXml: string, feedUrl: string, lang: string): string | null {
+  const isEn = lang === 'en';
+  const decodeXmlText = (val: string) =>
+    stripHtml(
+      decodeHtmlEntities(
+        (val || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      )
+    );
+  const feedTitle =
+    decodeXmlText(rawXml.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').slice(0, 120) ||
+    extractDomain(feedUrl) ||
+    feedUrl;
+  const items: Array<{ title: string; url: string; source: string; date: string; summary: string }> = [];
+  const seen = new Set<string>();
+  const blockRe = /<(item|entry)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(rawXml)) !== null && items.length < 60) {
+    const block = m[2];
+    const titleRaw = decodeXmlText(block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
+    const linkText = decodeHtmlEntities(
+      (block.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1] || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    ).trim();
+    const linkHref = decodeHtmlEntities(block.match(/<link[^>]+href=["']([^"']+)["']/i)?.[1] || '').trim();
+    const link = /^https?:\/\//i.test(linkText) ? linkText : /^https?:\/\//i.test(linkHref) ? linkHref : '';
+    if (!link || seen.has(link)) continue;
+    seen.add(link);
+    const sourceText =
+      decodeXmlText(block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] || '') ||
+      extractDomain(link) ||
+      'web';
+    const cleanTitle =
+      sourceText && titleRaw.endsWith(` - ${sourceText}`)
+        ? titleRaw.slice(0, -(` - ${sourceText}`).length).trim()
+        : titleRaw || link;
+    const pubRaw = decodeXmlText(
+      block.match(/<(?:pubDate|published|updated|dc:date)[^>]*>([\s\S]*?)<\/(?:pubDate|published|updated|dc:date)>/i)?.[1] || ''
+    );
+    const parsedTs = pubRaw ? Date.parse(pubRaw) : NaN;
+    const dateStr = Number.isFinite(parsedTs)
+      ? new Date(parsedTs).toLocaleString(isEn ? 'en-US' : 'ar', {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : '';
+    const summaryRaw = decodeXmlText(
+      block.match(/<(?:description|summary|content)[^>]*>([\s\S]*?)<\/(?:description|summary|content)>/i)?.[1] || ''
+    ).slice(0, 220);
+    items.push({
+      title: cleanTitle,
+      url: link,
+      source: sourceText,
+      date: dateStr,
+      summary: summaryRaw && summaryRaw !== cleanTitle ? summaryRaw : '',
+    });
+  }
+  if (items.length === 0) return null;
+
+  const cardsHtml = items
+    .map(
+      (it) => `<article class="card" data-url="${escapeHtml(it.url)}" data-title="${escapeHtml(it.title)}">
+  <div class="meta">
+    <span class="src">${escapeHtml(it.source)}</span>
+    ${it.date ? `<span class="dt">${escapeHtml(it.date)}</span>` : ''}
+  </div>
+  <h2>${escapeHtml(it.title)}</h2>
+  ${it.summary ? `<p>${escapeHtml(it.summary)}</p>` : ''}
+  <div class="actions">
+    <button type="button" class="btn-read">${isEn ? 'Read in app' : 'اقرأ داخل التطبيق'}</button>
+  </div>
+</article>`
+    )
+    .join('\n');
+
+  return `<!doctype html>
+<html lang="${isEn ? 'en' : 'ar'}" dir="${isEn ? 'ltr' : 'rtl'}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtml(feedTitle)}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #F8FAFC; color: #0F172A; }
+  header { position: sticky; top: 0; z-index: 10; background: #FFFFFF; border-bottom: 1px solid #E2E8F0; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 800; color: #0F172A; }
+  header span { font-size: 12px; font-weight: 700; color: #2563EB; background: #EFF6FF; padding: 4px 10px; border-radius: 999px; white-space: nowrap; }
+  main { max-width: 860px; margin: 0 auto; padding: 14px; display: grid; gap: 10px; }
+  .card { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 14px; padding: 14px; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+  .card:hover { border-color: #93C5FD; box-shadow: 0 4px 14px rgba(15,23,42,.06); }
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11px; }
+  .src { font-weight: 700; color: #2563EB; background: #EFF6FF; padding: 2px 8px; border-radius: 999px; }
+  .dt { color: #64748B; }
+  .card h2 { margin: 0 0 6px; font-size: 15px; line-height: 1.5; color: #0F172A; }
+  .card p { margin: 0 0 10px; font-size: 13px; line-height: 1.6; color: #475569; }
+  .actions { display: flex; justify-content: flex-start; }
+  .btn-read { border: 0; border-radius: 999px; background: #2563EB; color: #FFFFFF; font-size: 12px; font-weight: 700; padding: 7px 14px; cursor: pointer; }
+  .btn-read:hover { background: #1D4ED8; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>${escapeHtml(feedTitle)}</h1>
+    <span>${items.length} ${isEn ? 'articles' : 'مقال'}</span>
+  </header>
+  <main>${cardsHtml}</main>
+  <script>
+    document.addEventListener('click', function(e) {
+      var card = e.target && e.target.closest ? e.target.closest('.card') : null;
+      if (!card) return;
+      var url = card.getAttribute('data-url') || '';
+      var title = card.getAttribute('data-title') || '';
+      if (!/^https?:\\/\\//i.test(url)) return;
+      try {
+        window.parent.postMessage({ type: 'webnova-hybrid-nav', url: url, title: title }, '*');
+      } catch (err) {
+        window.location.href = '/api/browse?url=' + encodeURIComponent(url);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+// Fast SSRF-safe HTML & RSS/XML fetcher for Hybrid In-App Web Viewer (srcDoc rendering & Smart RSS parser)
+const hybridHtmlCache = new Map<string, { data: { html: string; finalUrl: string; title: string; contentType: string; isFeed: boolean }; expiresAt: number }>();
+
+app.get('/api/hybrid-html', async (req, res) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'auto';
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return res.status(400).json({ error: 'رابط غير صالح' });
+  }
+  const cached = hybridHtmlCache.get(rawUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.setHeader('X-Cache', 'HIT');
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    return res.json(cached.data);
+  }
+  try {
+    const { response, finalUrl } = await safeFetchExternal(rawUrl, 4500, lang);
+    if (!response.ok) {
+      return res.status(response.status).json({ error: `HTTP ${response.status}` });
+    }
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    const isHtmlType = !ct || ct.includes('text/html') || ct.includes('application/xhtml+xml');
+    const isXmlType =
+      ct.includes('rss+xml') ||
+      ct.includes('atom+xml') ||
+      ct.includes('application/xml') ||
+      ct.includes('text/xml') ||
+      /\/rss(\/|$|\?)|\/feed(\/|$|\?)|\.(rss|xml|atom)(\?|$)/i.test(finalUrl);
+    if (!isHtmlType && !isXmlType) {
+      return res.status(415).json({ error: 'Not HTML or XML feed' });
+    }
+    const html = await decodeResponseHtml(response);
+    if (!html || html.length > 2_000_000) {
+      return res.status(413).json({ error: 'Page too large' });
+    }
+    const isFeed = isXmlType && /<(rss|feed|rdf:rdf|channel|entry)\b/i.test(html.slice(0, 3000));
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = stripHtml(decodeHtmlEntities((titleMatch?.[1] || finalUrl).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'))).slice(0, 120);
+    const data = { html, finalUrl, title, contentType: ct, isFeed };
+    if (hybridHtmlCache.size >= 60) {
+      const oldest = hybridHtmlCache.keys().next().value;
+      if (oldest) hybridHtmlCache.delete(oldest);
+    }
+    hybridHtmlCache.set(rawUrl, { data, expiresAt: Date.now() + 300_000 });
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    return res.json(data);
+  } catch (error: any) {
+    const info = getCleanErrorInfo(error);
+    return res.status(info.status || 502).json({ error: info.message });
+  }
+});
+
+// Article Reader Mode Extractor (/api/reader?url=...&lang=ar|en|auto) with fast caching, images, charset & direction detection
+const readerExtractCache = new Map<string, { data: any; expiresAt: number }>();
+
 app.get('/api/reader', async (req, res) => {
   const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
   const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'auto';
   if (!rawUrl) {
     return res.status(400).json({ error: 'الرابط مطلوب' });
   }
+  const cacheKey = `${rawUrl}::${lang}`;
+  const cached = readerExtractCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.setHeader('X-Cache', 'HIT');
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
+    return res.json(cached.data);
+  }
   try {
-    const { response, finalUrl } = await safeFetchExternal(rawUrl, 12000, lang);
+    const { response, finalUrl } = await safeFetchExternal(rawUrl, 5000, lang);
     if (!response.ok) {
       return res.status(response.status).json({ error: `تعذر تحميل الصفحة (${response.status})` });
     }
@@ -7248,11 +7675,41 @@ app.get('/api/reader', async (req, res) => {
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const title = stripHtml(decodeHtmlEntities(titleMatch?.[1] || finalUrl));
 
+    const descMatch =
+      html.match(/<meta[^>]+(?:name=["']description["']|property=["']og:description["'])[^>]+content=["']([^"']{10,400})["']/i) ||
+      html.match(/<meta[^>]+content=["']([^"']{10,400})["'][^>]+(?:name=["']description["']|property=["']og:description["'])/i);
+    const description = descMatch?.[1] ? stripHtml(decodeHtmlEntities(descMatch[1])) : '';
+
+    // Extract primary article images (og:image + <img> inside main/article)
+    const imageUrls: string[] = [];
+    const seenImgs = new Set<string>();
+    const pushImg = (src?: string) => {
+      if (!src) return;
+      const trimmed = decodeHtmlEntities(src).trim();
+      if (!trimmed || trimmed.startsWith('data:') || /logo|icon|avatar|pixel|sprite|1x1/i.test(trimmed)) return;
+      try {
+        const abs = new URL(trimmed, finalUrl).toString();
+        if (!/^https?:\/\//i.test(abs) || seenImgs.has(abs)) return;
+        seenImgs.add(abs);
+        imageUrls.push(abs);
+      } catch {
+        // ignore invalid image URL
+      }
+    };
+    const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1];
+    pushImg(ogImg);
+
     // Focus on <article> or <main> when available, preserving readable paragraph line breaks
     const mainBlock =
       html.match(/<article[^>]*>([\s\S]*?)<\/article>/i)?.[1] ||
       html.match(/<main[^>]*>([\s\S]*?)<\/main>/i)?.[1] ||
       html;
+
+    const imgRegex = /<img[^>]+(?:src|data-src)=["']([^"']+)["']/gi;
+    let imgMatch: RegExpExecArray | null;
+    while ((imgMatch = imgRegex.exec(mainBlock)) !== null && imageUrls.length < 8) {
+      pushImg(imgMatch[1]);
+    }
 
     const cleanedHtml = mainBlock
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -7272,13 +7729,22 @@ app.get('/api/reader', async (req, res) => {
       .slice(0, 12000);
 
     const dir = detectTextDirection(`${title} ${text.slice(0, 600)}`);
-    res.json({
+    const payload = {
       title,
       url: finalUrl,
-      text,
+      description,
+      images: imageUrls,
+      text: text || description,
       dir,
       lang: dir === 'rtl' ? 'ar' : 'en',
-    });
+    };
+    if (readerExtractCache.size > 120) {
+      const oldestKey = readerExtractCache.keys().next().value;
+      if (oldestKey) readerExtractCache.delete(oldestKey);
+    }
+    readerExtractCache.set(cacheKey, { data: payload, expiresAt: Date.now() + 180_000 });
+    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
+    res.json(payload);
   } catch (error: any) {
     const info = getCleanErrorInfo(error);
     console.warn(`[api/reader] status=${info.status} ${info.message}`);
@@ -7318,8 +7784,8 @@ interface LiveSearchItem {
   snippet: string;
 }
 
-// Safe fetch wrapper with timeout
-async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<any> {
+// Safe fetch wrapper with tight timeout & optional abort signal
+async function fetchJsonWithTimeout(url: string, timeoutMs = 2600): Promise<any> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -7339,25 +7805,41 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<any>
   }
 }
 
+function resolveWithTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 // Real live web search aggregator (Arabic Wikipedia + English Wikipedia + DuckDuckGo Instant Answer + HN Algolia)
 async function fetchLiveWebSources(query: string): Promise<LiveSearchItem[]> {
   const encoded = encodeURIComponent(query);
   const hasArabic = /[\u0600-\u06FF]/.test(query);
   const [arWiki, ddg, enWiki, hn] = await Promise.all([
     fetchJsonWithTimeout(
-      `https://ar.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&srlimit=5`
+      `https://ar.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&srlimit=4`,
+      2000
     ),
     fetchJsonWithTimeout(
-      `https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`
+      `https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`,
+      1900
     ),
     !hasArabic
       ? fetchJsonWithTimeout(
-          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&srlimit=4`
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&utf8=&format=json&srlimit=3`,
+          2000
         )
       : Promise.resolve(null),
     !hasArabic
       ? fetchJsonWithTimeout(
-          `https://hn.algolia.com/api/v1/search?query=${encoded}&hitsPerPage=3`
+          `https://hn.algolia.com/api/v1/search?query=${encoded}&hitsPerPage=3`,
+          1900
         )
       : Promise.resolve(null),
   ]);
@@ -7499,7 +7981,7 @@ const MOBILE_SAFARI_UA =
 
 async function fetchTextWithTimeout(
   url: string,
-  timeoutMs = 5500,
+  timeoutMs = 2600,
   userAgent = DESKTOP_CHROME_UA,
   extraHeaders?: Record<string, string>
 ): Promise<string | null> {
@@ -7530,9 +8012,18 @@ interface SerpWebItem {
   siteName: string;
   snippet: string;
   date?: string;
+  publishedDate?: string;
+  timestamp?: number;
   source?: string;
+  engine?: 'google' | 'bing' | 'brave' | 'duckduckgo' | 'wikipedia' | 'yandex';
+  engineLabel?: string;
   thumbnail?: string;
+  isVideo?: boolean;
+  videoDuration?: string;
+  videoUrl?: string;
   author?: string;
+  points?: number;
+  commentsCount?: number;
 }
 
 interface SerpImageItem {
@@ -7551,17 +8042,28 @@ interface SerpVideoItem {
   thumbnail?: string;
   channel?: string;
   youtubeId?: string;
+  publishedDate?: string;
+  timestamp?: number;
 }
 
 async function fetchSuggestQueries(query: string, lang: 'ar' | 'en' = 'ar'): Promise<string[]> {
+  const cacheKey = query.trim().toLowerCase();
+  const cached = suggestResponseCache.get(cacheKey);
+  if (cached) {
+    return cached.filter((s) => s.trim().toLowerCase() !== cacheKey).slice(0, 6);
+  }
   const data = await fetchJsonWithTimeout(
     `https://suggestqueries.google.com/complete/search?client=firefox&hl=${lang}&q=${encodeURIComponent(query)}`,
-    3500
+    1600
   );
   if (!Array.isArray(data?.[1])) return [];
-  return data[1]
-    .filter((item: unknown): item is string => typeof item === 'string' && item.trim().toLowerCase() !== query.trim().toLowerCase())
+  const list = data[1]
+    .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
     .slice(0, 8);
+  if (list.length > 0) {
+    suggestResponseCache.set(cacheKey, list, 10 * 60 * 1000);
+  }
+  return list.filter((item) => item.trim().toLowerCase() !== cacheKey).slice(0, 6);
 }
 
 // Safely probe whether a single-word brand or dotted domain query resolves to a live public website
@@ -7569,13 +8071,15 @@ async function fetchDirectSiteMatch(query: string, lang: 'ar' | 'en' = 'ar'): Pr
   const trimmed = query.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
   if (!trimmed || /\s/.test(trimmed) || trimmed.length < 3 || trimmed.length > 60) return null;
   if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*$/i.test(trimmed)) return null;
+  // Only run full HTTP probe for explicit dotted domains or short brand names
+  if (!trimmed.includes('.') && trimmed.length > 20) return null;
 
   const candidateHost = trimmed.includes('.') ? trimmed : `${trimmed}.com`;
   const candidateUrl = `https://${candidateHost}/`;
   try {
     const validated = await validateExternalUrl(candidateUrl);
     if (!validated) return null;
-    const { response, finalUrl } = await safeFetchExternal(validated.toString(), 3200, lang, 'desktop', {
+    const { response, finalUrl } = await safeFetchExternal(validated.toString(), 1600, lang, 'desktop', {
       safeSearchOff: true,
       route: 'ipv4',
     });
@@ -7609,41 +8113,167 @@ async function fetchDirectSiteMatch(query: string, lang: 'ar' | 'en' = 'ar'): Pr
   }
 }
 
-function parseRecencyScore(dateStr?: string, snippet?: string): number {
+const AR_MONTHS: Record<string, number> = {
+  يناير: 0,
+  فبراير: 1,
+  مارس: 2,
+  أبريل: 3,
+  ابريل: 3,
+  مايو: 4,
+  يونيو: 5,
+  يوليو: 6,
+  أغسطس: 7,
+  اغسطس: 7,
+  سبتمبر: 8,
+  أكتوبر: 9,
+  اكتوبر: 9,
+  نوفمبر: 10,
+  ديسمبر: 11,
+};
+
+function parseRecencyScore(dateStr?: string, snippet?: string, explicitTs?: number): number {
+  if (typeof explicitTs === 'number' && Number.isFinite(explicitTs) && explicitTs > 0) {
+    return explicitTs;
+  }
   const now = Date.now();
+  const maxAllowed = now + 86_400_000;
   if (dateStr) {
     const t = Date.parse(dateStr);
-    if (!isNaN(t) && t > 0) return t;
+    if (!isNaN(t) && t > 0 && t <= maxAllowed) return t;
   }
-  const text = `${dateStr || ''} ${snippet || ''}`.toLowerCase();
+  const combined = `${dateStr || ''} ${snippet || ''}`.trim();
+  const text = combined.toLowerCase();
+
+  // Arabic month pattern e.g. "28 ديسمبر 2026"
+  const arMonthMatch = combined.match(/(\d{1,2})\s+(يناير|فبراير|مارس|[أا]بريل|مايو|يونيو|يوليو|[أا]غسطس|سبتمبر|[أا]كتوبر|نوفمبر|ديسمبر)\s+(\d{4})/);
+  if (arMonthMatch) {
+    const day = parseInt(arMonthMatch[1], 10);
+    const month = AR_MONTHS[arMonthMatch[2]];
+    const year = parseInt(arMonthMatch[3], 10);
+    if (month !== undefined && day >= 1 && day <= 31 && year >= 2000) {
+      const ts = new Date(year, month, day, 12, 0, 0).getTime();
+      if (ts <= maxAllowed) return ts;
+    }
+  }
+
+  if (/الآن|just now|\bnow\b/.test(text)) return now - 30_000;
+
+  const secMatch = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:ثانية|ثوان|ثواني)|(\d+)\s*(?:s|sec|secs|second|seconds)\s*ago/);
+  if (secMatch) {
+    const secs = parseInt(secMatch[1] || secMatch[2], 10) || 10;
+    return now - secs * 1000;
+  }
+
   const minMatch = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:دقيقة|دقائق)|(\d+)\s*(?:m|min|mins|minute|minutes)\s*ago/);
   if (minMatch) {
     const mins = parseInt(minMatch[1] || minMatch[2], 10) || 1;
     return now - mins * 60 * 1000;
   }
-  const hourMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:ساعة|ساعات)|(\d+)\s*(?:h|hr|hrs|hour|hours)\s*ago/);
+  if (/منذ\s*دقيقة|قبل\s*دقيقة/.test(text)) return now - 60_000;
+
+  const hourMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:ساعة|ساعات|ساعتين)|(\d+)\s*(?:h|hr|hrs|hour|hours)\s*ago/);
   if (hourMatch) {
-    const hrs = parseInt(hourMatch[1] || hourMatch[2] || '1', 10);
+    const rawH = hourMatch[1] || hourMatch[2];
+    const hrs = rawH ? parseInt(rawH, 10) : /ساعتين/.test(text) ? 2 : 1;
     return now - hrs * 3600 * 1000;
   }
-  const dayMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:يوم|أيام|يومان)|(\d+)\s*(?:d|day|days)\s*ago|yesterday|أمس/);
+
+  if (/^اليوم\b|\btoday\b/.test(text)) return now - 4 * 3600 * 1000;
+
+  const dayMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:يوم|أيام|يومان|يومين)|(\d+)\s*(?:d|day|days)\s*ago|yesterday|أمس/);
   if (dayMatch) {
-    const days = parseInt(dayMatch[1] || dayMatch[2] || '1', 10);
+    const rawD = dayMatch[1] || dayMatch[2];
+    const days = rawD ? parseInt(rawD, 10) : /يومان|يومين/.test(text) ? 2 : 1;
     return now - days * 86400 * 1000;
   }
   const weekMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:أسبوع|أسابيع|أسبوعين)|(\d+)\s*(?:w|wk|wks|week|weeks)\s*ago/);
   if (weekMatch) {
-    const weeks = parseInt(weekMatch[1] || weekMatch[2] || '1', 10);
+    const rawW = weekMatch[1] || weekMatch[2];
+    const weeks = rawW ? parseInt(rawW, 10) : /أسبوعين/.test(text) ? 2 : 1;
     return now - weeks * 7 * 86400 * 1000;
   }
-  const monthMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:شهر|أشهر|شهران)|(\d+)\s*(?:mo|month|months)\s*ago/);
+  const monthMatch = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:شهر|أشهر|شهران|شهرين)|(\d+)\s*(?:mo|month|months)\s*ago/);
   if (monthMatch) {
-    const months = parseInt(monthMatch[1] || monthMatch[2] || '1', 10);
+    const rawMo = monthMatch[1] || monthMatch[2];
+    const months = rawMo ? parseInt(rawMo, 10) : /شهران|شهرين/.test(text) ? 2 : 1;
     return now - months * 30 * 86400 * 1000;
   }
-  if (text.includes('2026')) return Date.parse('2026-01-01');
-  if (text.includes('2025')) return Date.parse('2025-01-01');
+
+  const yearMatch = text.match(/\b(202[0-7]|201\d)\b/);
+  if (yearMatch) {
+    const yr = parseInt(yearMatch[1], 10);
+    const ts = Date.parse(`${yr}-06-01`);
+    return ts <= maxAllowed ? ts : now - 30 * 86400 * 1000;
+  }
   return 0;
+}
+
+function formatPublishedDisplay(ts: number, lang: 'ar' | 'en', fallback?: string): string | undefined {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return fallback;
+  const now = Date.now();
+  const diffMs = Math.max(0, now - ts);
+  const diffMins = Math.floor(diffMs / 60_000);
+  const diffHours = Math.floor(diffMs / 3_600_000);
+  const d = new Date(ts);
+  const timeStr = d.toLocaleTimeString(lang === 'en' ? 'en-US' : 'ar-SA', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (diffMins < 2) return lang === 'en' ? 'Just now' : 'الآن';
+  if (diffMins < 60) return lang === 'en' ? `${diffMins}m ago` : `منذ ${diffMins} دقيقة`;
+  if (diffHours < 6) {
+    return lang === 'en' ? `${diffHours}h ago · ${timeStr}` : `منذ ${diffHours} ساعات · ${timeStr}`;
+  }
+  const nowDate = new Date(now);
+  const isSameDay =
+    d.getFullYear() === nowDate.getFullYear() &&
+    d.getMonth() === nowDate.getMonth() &&
+    d.getDate() === nowDate.getDate();
+  if (isSameDay) {
+    return lang === 'en' ? `Today · ${timeStr}` : `اليوم - ${timeStr}`;
+  }
+  if (diffHours < 48) {
+    return lang === 'en' ? `Yesterday · ${timeStr}` : `أمس - ${timeStr}`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays <= 6) {
+    return lang === 'en' ? `${diffDays}d ago` : `منذ ${diffDays} أيام`;
+  }
+  const datePart = d.toLocaleDateString(lang === 'en' ? 'en-US' : 'ar-EG', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+  return `${datePart} · ${timeStr}`;
+}
+
+function isUsableThumbUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  const u = rawUrl.trim();
+  if (!/^https?:\/\//i.test(u)) return undefined;
+  if (/\b(1x1|spacer|pixel|blank|transparent|favicon\.ico)\b/i.test(u)) return undefined;
+  if (u.includes('bing.com/sa/simg/Flag')) return undefined;
+  return u;
+}
+
+function extractInlineImageFromHtml(block: string, baseUrl?: string): string | undefined {
+  const imgMatches = block.matchAll(/<img\b[^>]+(?:data-src|src)=["']([^"']+)["'][^>]*>/gi);
+  for (const m of imgMatches) {
+    let candidate = decodeHtmlEntities(m[1] || '').trim();
+    if (!candidate || candidate.startsWith('data:')) continue;
+    if (candidate.startsWith('//')) candidate = `https:${candidate}`;
+    if (baseUrl && !/^https?:\/\//i.test(candidate)) {
+      try {
+        candidate = new URL(candidate, baseUrl).toString();
+      } catch {
+        continue;
+      }
+    }
+    const clean = isUsableThumbUrl(candidate);
+    if (clean) return clean;
+  }
+  return undefined;
 }
 
 function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'): SerpWebItem[] {
@@ -7654,7 +8284,7 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
   const results: SerpWebItem[] = [];
   const seen = new Set<string>();
   for (const rawBlock of blocks) {
-    const block = rawBlock.split(/<\/li>\s*(?=<li|<\/ol>)/i)[0] || rawBlock.slice(0, 4500);
+    const block = rawBlock.split(/<\/li>\s*(?=<li|<\/ol>)/i)[0] || rawBlock.slice(0, 5000);
     const rawHref =
       block.match(/<h2[^>]*>[\s\S]*?href="([^"]+)"/i)?.[1] ||
       block.match(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*class="[^"]*\btil\b/i)?.[1];
@@ -7670,11 +8300,17 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
       block.match(/<p[^>]*>([\s\S]*?)<\/p>/i)?.[1] ||
       '';
     const dateMatch =
-      snipRaw.match(/<span[^>]*class="[^"]*news_dt[^"]*"[^>]*>([\s\S]*?)<\/span>/i) ||
-      snipRaw.match(/^([A-Za-z]{3}\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{4}|(?:قبل|منذ)\s+[^\s·—]+|\d+\s+(?:days?|hours?|mins?|weeks?)\s+ago)/i);
-    const dateText = dateMatch ? stripHtml(decodeHtmlEntities(dateMatch[1] || '')).trim() : undefined;
+      block.match(/<span[^>]*class="[^"]*news_dt[^"]*"[^>]*>([\s\S]*?)<\/span>/i) ||
+      block.match(/<time[^>]*datetime="([^"]+)"/i) ||
+      snipRaw.match(/^([A-Za-z]{3}\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{4}|(?:قبل|منذ)\s+[^\s·—\-]+(?:\s+[^\s·—\-]+)?|\d+\s+(?:days?|hours?|mins?|minutes?|weeks?|months?)\s+ago)/i);
+    const rawDateText = dateMatch ? stripHtml(decodeHtmlEntities(dateMatch[1] || '')).trim() : undefined;
     const snippet = stripHtml(decodeHtmlEntities(snipRaw));
+    const ts = parseRecencyScore(rawDateText, snippet);
     const domain = extractDomain(realUrl);
+    const ytId = extractYouTubeId(realUrl);
+    const inlineThumb = extractInlineImageFromHtml(block, realUrl) || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined);
+    const isVid = Boolean(ytId || /(?:vimeo\.com|dailymotion\.com|tiktok\.com)/i.test(domain));
+
     results.push({
       title: title || domain,
       url: realUrl,
@@ -7685,8 +8321,15 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
         (lang === 'en'
           ? `Direct live result from ${domain}.`
           : `نتيجة ويب مباشرة من ${domain}.`),
-      date: dateText,
+      date: formatPublishedDisplay(ts, lang, rawDateText),
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
+      thumbnail: inlineThumb,
+      isVideo: isVid || undefined,
+      videoUrl: isVid ? realUrl : undefined,
       source: 'web',
+      engine: 'bing',
+      engineLabel: 'Bing',
     });
     if (results.length >= limit) break;
   }
@@ -7695,10 +8338,11 @@ function parseBingOrganicBlocks(html: string, limit: number, lang: 'ar' | 'en'):
 
 async function fetchBingWebResults(
   query: string,
-  limit = 12,
+  limit = 16,
   lang: 'ar' | 'en' = 'ar',
   safeSearchOff = true,
-  timeSort = 'all'
+  timeSort = 'all',
+  page = 1
 ): Promise<SerpWebItem[]> {
   // When SafeSearch is OFF, use unfiltered global markets (en-GB / en-US) while keeping setlang=ar for Arabic queries
   const queryHasArabic = /[\u0600-\u06FF]/.test(query);
@@ -7706,6 +8350,7 @@ async function fetchBingWebResults(
   const primaryCc = lang === 'en' ? '&cc=US' : safeSearchOff ? '&cc=GB' : queryHasArabic ? '' : '&cc=GB';
   const primarySetLang = queryHasArabic && lang !== 'en' ? 'ar' : 'en';
   const adlt = safeSearchOff ? '&adlt=off' : '';
+  const firstOffset = page > 1 ? `&first=${(page - 1) * 10 + 1}` : '';
   const mobileSafariUa =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
   const cookieHeader = safeSearchOff
@@ -7723,9 +8368,9 @@ async function fetchBingWebResults(
     timeFilterParam = '&qft=+filterui:age-1y';
   }
 
-  const fetchMarket = async (mkt: string, ccParam: string, setLangCode: string): Promise<SerpWebItem[]> => {
-    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${setLangCode}${ccParam}${adlt}${timeFilterParam}`;
-    const html = await fetchTextWithTimeout(url, 3800, mobileSafariUa, {
+  const fetchMarket = async (mkt: string, ccParam: string, setLangCode: string, ms = 2400): Promise<SerpWebItem[]> => {
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}&setlang=${setLangCode}${ccParam}${adlt}${timeFilterParam}${firstOffset}&count=${Math.min(20, Math.max(10, limit))}`;
+    const html = await fetchTextWithTimeout(url, ms, mobileSafariUa, {
       Cookie: cookieHeader,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': setLangCode === 'ar' ? 'ar-SA,ar;q=0.9,en;q=0.7' : 'en-GB,en;q=0.95',
@@ -7735,13 +8380,13 @@ async function fetchBingWebResults(
   };
 
   try {
-    let results = await fetchMarket(primaryMkt, primaryCc, primarySetLang);
-    // Multi-market regional unblock failover (en-GB / en-US / ar-SA blend when fewer than 5 results)
-    if (results.length < 5 && safeSearchOff) {
+    let results = await fetchMarket(primaryMkt, primaryCc, primarySetLang, 2200);
+    // Single parallel backup race when primary market yields fewer than 4 results
+    if (results.length < 4 && safeSearchOff) {
       const backups = await Promise.all([
-        primaryMkt !== 'en-GB' ? fetchMarket('en-GB', '&cc=GB', 'en') : Promise.resolve([]),
-        primaryMkt !== 'en-US' ? fetchMarket('en-US', '&cc=US', 'en') : Promise.resolve([]),
-        queryHasArabic && primaryMkt !== 'ar-SA' ? fetchMarket('ar-SA', '&cc=SA', 'ar') : Promise.resolve([]),
+        primaryMkt !== 'en-GB' ? fetchMarket('en-GB', '&cc=GB', 'en', 1700) : Promise.resolve([]),
+        primaryMkt !== 'en-US' ? fetchMarket('en-US', '&cc=US', 'en', 1700) : Promise.resolve([]),
+        queryHasArabic && primaryMkt !== 'ar-SA' ? fetchMarket('ar-SA', '&cc=SA', 'ar', 1700) : Promise.resolve([]),
       ]);
       const seen = new Set(results.map((r) => r.url));
       for (const batch of backups) {
@@ -7781,7 +8426,7 @@ async function fetchDuckDuckGoWebResults(
         : '';
     const kp = safeSearchOff ? '&kp=-2' : '&kp=1';
     const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}${kp}${df}`;
-    const html = await fetchTextWithTimeout(url, 3600, DESKTOP_CHROME_UA, {
+    const html = await fetchTextWithTimeout(url, 2100, DESKTOP_CHROME_UA, {
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.8,en;q=0.7',
     });
@@ -7811,6 +8456,11 @@ async function fetchDuckDuckGoWebResults(
       const snippet = stripHtml(decodeHtmlEntities(snipRaw));
       const domain = extractDomain(href);
       if (!domain) continue;
+      const dateRaw =
+        block.match(/class="result__timestamp"[^>]*>([\s\S]*?)<\/span>/i)?.[1] || undefined;
+      const ts = parseRecencyScore(dateRaw, snippet);
+      const ytId = extractYouTubeId(href);
+      const isVid = Boolean(ytId || /(?:vimeo\.com|dailymotion\.com|tiktok\.com)/i.test(domain));
       results.push({
         title: title || domain,
         url: href,
@@ -7819,7 +8469,15 @@ async function fetchDuckDuckGoWebResults(
         snippet:
           snippet ||
           (lang === 'en' ? `Direct web result from ${domain}.` : `نتيجة ويب مباشرة من ${domain}.`),
+        date: formatPublishedDisplay(ts, lang, dateRaw ? stripHtml(dateRaw) : undefined),
+        publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+        timestamp: ts > 0 ? ts : undefined,
+        thumbnail: ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined,
+        isVideo: isVid || undefined,
+        videoUrl: isVid ? href : undefined,
         source: 'web',
+        engine: 'duckduckgo',
+        engineLabel: 'DuckDuckGo',
       });
       if (results.length >= limit) break;
     }
@@ -7831,14 +8489,17 @@ async function fetchDuckDuckGoWebResults(
 
 async function fetchBraveWebResults(
   query: string,
-  limit = 10,
+  limit = 14,
   lang: 'ar' | 'en' = 'ar',
   safeSearchOff = true,
-  timeSort = 'all'
+  timeSort = 'all',
+  page = 1
 ): Promise<SerpWebItem[]> {
   try {
     const tf =
-      timeSort === 'latest' || timeSort === 'day'
+      timeSort === 'latest'
+        ? '&tf=pw'
+        : timeSort === 'day'
         ? '&tf=pd'
         : timeSort === 'week'
         ? '&tf=pw'
@@ -7847,8 +8508,9 @@ async function fetchBraveWebResults(
         : timeSort === 'year'
         ? '&tf=py'
         : '';
-    const url = `https://search.brave.com/search?q=${encodeURIComponent(query)}${tf}`;
-    const html = await fetchTextWithTimeout(url, 3600, DESKTOP_CHROME_UA, {
+    const offsetParam = page > 1 ? `&offset=${page - 1}` : '';
+    const url = `https://search.brave.com/search?q=${encodeURIComponent(query)}${tf}${offsetParam}`;
+    const html = await fetchTextWithTimeout(url, 2300, DESKTOP_CHROME_UA, {
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.8,en;q=0.7',
       Cookie: safeSearchOff ? 'safesearch=off' : 'safesearch=moderate',
@@ -7871,6 +8533,12 @@ async function fetchBraveWebResults(
       const descMatch = block.match(/class="[^"]*snippet-description[^"]*"[^>]*>([\s\S]*?)<\/p>/i)
         || block.match(/class="[^"]*snippet-content[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
       const snippet = stripHtml(decodeHtmlEntities(descMatch?.[1] || ''));
+      const dateRaw =
+        block.match(/class="[^"]*(?:t-secondary|age|date)[^"]*"[^>]*>([\s\S]*?)<\/span>/i)?.[1] || undefined;
+      const ts = parseRecencyScore(dateRaw ? stripHtml(decodeHtmlEntities(dateRaw)) : undefined, snippet);
+      const ytId = extractYouTubeId(href);
+      const inlineThumb = extractInlineImageFromHtml(block, href) || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined);
+      const isVid = Boolean(ytId || /(?:vimeo\.com|dailymotion\.com|tiktok\.com)/i.test(domain));
       results.push({
         title: title || domain,
         url: href,
@@ -7879,13 +8547,453 @@ async function fetchBraveWebResults(
         snippet:
           snippet ||
           (lang === 'en' ? `Direct web result from ${domain}.` : `نتيجة ويب مباشرة من ${domain}.`),
+        date: formatPublishedDisplay(ts, lang, dateRaw ? stripHtml(decodeHtmlEntities(dateRaw)) : undefined),
+        publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+        timestamp: ts > 0 ? ts : undefined,
+        thumbnail: inlineThumb,
+        isVideo: isVid || undefined,
+        videoUrl: isVid ? href : undefined,
         source: 'web',
+        engine: 'brave',
+        engineLabel: 'Brave',
       });
       if (results.length >= limit) break;
     }
     return results;
   } catch {
     return [];
+  }
+}
+
+async function fetchGoogleWebResults(
+  query: string,
+  limit = 14,
+  lang: 'ar' | 'en' = 'ar',
+  safeSearchOff = true,
+  timeSort = 'all',
+  page = 1
+): Promise<SerpWebItem[]> {
+  try {
+    const tbs =
+      timeSort === 'latest'
+        ? '&tbs=qdr:w,sbd:1'
+        : timeSort === 'day'
+        ? '&tbs=qdr:d,sbd:1'
+        : timeSort === 'week'
+        ? '&tbs=qdr:w,sbd:1'
+        : timeSort === 'month'
+        ? '&tbs=qdr:m,sbd:1'
+        : timeSort === 'year'
+        ? '&tbs=qdr:y,sbd:1'
+        : '';
+    const startParam = page > 1 ? `&start=${(page - 1) * 10}` : '';
+    const safeParam = safeSearchOff ? '&safe=off' : '&safe=active';
+    const hl = lang === 'en' ? 'en' : 'ar';
+    const url = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=${hl}&num=${Math.min(20, limit + 4)}${safeParam}${tbs}${startParam}&gbv=1`;
+    const html = await fetchTextWithTimeout(url, 2200, DESKTOP_CHROME_UA, {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.9,en;q=0.7',
+      Cookie: 'CONSENT=YES+cb.20230531-07-p0.en+FX+999; SOCS=CAESHAgBEhJnd3NfMjAyNDAxMTAtMF9SQzIaAmFyIAEaBgiA_-isBg',
+    });
+    if (!html || /sorry\/index|unusual traffic|captcha/i.test(html)) return [];
+
+    const results: SerpWebItem[] = [];
+    const seen = new Set<string>();
+    const linkMatches = html.matchAll(/<a\b[^>]+href="(\/url\?q=[^"]+|https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi);
+    for (const m of linkMatches) {
+      let href = decodeHtmlEntities(m[1] || '').trim();
+      if (href.startsWith('/url?')) {
+        try {
+          const parsed = new URL(`https://www.google.com${href}`);
+          const target = parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
+          if (target) href = target;
+        } catch {
+          continue;
+        }
+      }
+      if (!/^https?:\/\//i.test(href)) continue;
+      const domain = extractDomain(href);
+      if (
+        !domain ||
+        domain === 'google.com' ||
+        domain.endsWith('.google.com') ||
+        domain.includes('gstatic.com') ||
+        domain.includes('googleusercontent.com') ||
+        domain.includes('schema.org') ||
+        seen.has(href)
+      ) {
+        continue;
+      }
+      const innerHtml = m[2] || '';
+      const h3Text = stripHtml(decodeHtmlEntities(innerHtml.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i)?.[1] || ''));
+      const rawText = stripHtml(decodeHtmlEntities(innerHtml));
+      const title = (h3Text || rawText).trim();
+      if (!title || title.length < 3 || /^(cached|similar|translate|المزيد|مترجم)/i.test(title)) continue;
+      seen.add(href);
+
+      const afterStart = (m.index || 0) + m[0].length;
+      const contextSlice = html.slice(afterStart, afterStart + 1000);
+      const snippetRaw =
+        contextSlice.match(/class="[^"]*(?:VwiC3b|s3v9rd|BNeawe\s+s3v9rd|yXK7lf)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span)>/i)?.[1] ||
+        '';
+      const dateRaw =
+        contextSlice.match(/class="[^"]*(?:MUxGbd|r0bn4c|LEwnzc)[^"]*"[^>]*>([\s\S]*?)<\/span>/i)?.[1] || undefined;
+      const snippet = stripHtml(decodeHtmlEntities(snippetRaw)).slice(0, 220);
+      const ts = parseRecencyScore(dateRaw ? stripHtml(decodeHtmlEntities(dateRaw)) : undefined, snippet);
+      const ytId = extractYouTubeId(href);
+      const isVid = Boolean(ytId || /(?:vimeo\.com|dailymotion\.com|tiktok\.com)/i.test(domain));
+
+      results.push({
+        title,
+        url: href,
+        domain,
+        siteName: domain,
+        snippet:
+          snippet ||
+          (lang === 'en' ? `Google Search result from ${domain}.` : `نتيجة بحث Google من ${domain}.`),
+        date: formatPublishedDisplay(ts, lang, dateRaw ? stripHtml(decodeHtmlEntities(dateRaw)) : undefined),
+        publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+        timestamp: ts > 0 ? ts : undefined,
+        thumbnail: ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined,
+        isVideo: isVid || undefined,
+        videoUrl: isVid ? href : undefined,
+        source: 'web',
+        engine: 'google',
+        engineLabel: 'Google',
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipediaWebResults(
+  query: string,
+  limit = 16,
+  lang: 'ar' | 'en' = 'ar'
+): Promise<SerpWebItem[]> {
+  const fetchWikiLang = async (wikiLang: 'ar' | 'en', perLimit: number): Promise<SerpWebItem[]> => {
+    try {
+      const url = `https://${wikiLang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        query
+      )}&gsrlimit=${perLimit}&prop=pageimages|extracts|info&piprop=thumbnail&pithumbsize=480&exintro=1&explaintext=1&exsentences=2&inprop=url&utf8=1&format=json`;
+      const json = await fetchJsonWithTimeout(url, 2200);
+      const pagesObj = json?.query?.pages;
+      if (!pagesObj || typeof pagesObj !== 'object') return [];
+      const rows = Object.values(pagesObj) as Array<any>;
+      rows.sort((a, b) => (Number(a?.index) || 999) - (Number(b?.index) || 999));
+      return rows
+        .map((row: any): SerpWebItem | null => {
+          const title = String(row?.title || '').trim();
+          if (!title) return null;
+          const articleUrl =
+            typeof row?.fullurl === 'string' && row.fullurl.startsWith('http')
+              ? row.fullurl
+              : `https://${wikiLang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
+          const snippet = stripHtml(decodeHtmlEntities(String(row?.extract || ''))).trim();
+          const touchedTs = row?.touched ? Date.parse(String(row.touched)) : 0;
+          const ts = Number.isFinite(touchedTs) && touchedTs > 0 ? touchedTs : 0;
+          const thumb = isUsableThumbUrl(row?.thumbnail?.source);
+          return {
+            title: `${title} — ${wikiLang === 'ar' ? 'ويكيبيديا' : 'Wikipedia'}`,
+            url: articleUrl,
+            domain: `${wikiLang}.wikipedia.org`,
+            siteName: wikiLang === 'ar' ? 'ويكيبيديا' : 'Wikipedia',
+            snippet:
+              snippet ||
+              (wikiLang === 'ar'
+                ? `مقالة موسوعية من ويكيبيديا حول ${title}.`
+                : `Wikipedia encyclopedia article about ${title}.`),
+            date: formatPublishedDisplay(ts, lang),
+            publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+            timestamp: ts > 0 ? ts : undefined,
+            thumbnail: thumb,
+            source: 'wiki',
+            engine: 'wikipedia',
+            engineLabel: wikiLang === 'ar' ? 'ويكيبيديا' : 'Wikipedia',
+          };
+        })
+        .filter((x: SerpWebItem | null): x is SerpWebItem => Boolean(x));
+    } catch {
+      return [];
+    }
+  };
+
+  const primary = lang === 'en' ? 'en' : 'ar';
+  const secondary = primary === 'ar' ? 'en' : 'ar';
+  const [pList, sList] = await Promise.all([
+    fetchWikiLang(primary, limit),
+    fetchWikiLang(secondary, Math.min(8, limit)),
+  ]);
+  const out: SerpWebItem[] = [];
+  const seen = new Set<string>();
+  for (const item of [...pList, ...sList]) {
+    if (seen.has(item.url)) continue;
+    seen.add(item.url);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+async function fetchYandexWebResults(
+  query: string,
+  limit = 14,
+  lang: 'ar' | 'en' = 'ar',
+  page = 1
+): Promise<SerpWebItem[]> {
+  try {
+    const pParam = page > 1 ? `&p=${page - 1}` : '';
+    const url = `https://yandex.com/search/?text=${encodeURIComponent(query)}${pParam}`;
+    const html = await fetchTextWithTimeout(url, 2200, DESKTOP_CHROME_UA, {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.9,en;q=0.7',
+    });
+    if (!html || /showcaptcha|smartcaptcha/i.test(html)) return [];
+
+    const results: SerpWebItem[] = [];
+    const seen = new Set<string>();
+    const blocks = html.split(/class="serp-item\b/g).slice(1);
+    for (const block of blocks) {
+      const aMatch =
+        block.match(/class="[^"]*(?:OrganicTitle-Link|organic__url)[^"]*"[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i) ||
+        block.match(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!aMatch) continue;
+      const href = decodeHtmlEntities(aMatch[1]).trim();
+      const domain = extractDomain(href);
+      if (!domain || domain.includes('yandex.') || domain.includes('ya.ru') || seen.has(href)) continue;
+      seen.add(href);
+      const title = stripHtml(decodeHtmlEntities(aMatch[2] || ''));
+      const snipRaw =
+        block.match(/class="[^"]*(?:OrganicTextContentSpan|organic__text|ExtendedText)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span)>/i)?.[1] ||
+        '';
+      const snippet = stripHtml(decodeHtmlEntities(snipRaw));
+      if (!title) continue;
+      const ts = parseRecencyScore(undefined, snippet);
+      const ytId = extractYouTubeId(href);
+      const inlineThumb = extractInlineImageFromHtml(block, href) || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined);
+      const isVid = Boolean(ytId || /(?:vimeo\.com|dailymotion\.com|tiktok\.com)/i.test(domain));
+      results.push({
+        title,
+        url: href,
+        domain,
+        siteName: domain,
+        snippet:
+          snippet ||
+          (lang === 'en' ? `Yandex Search result from ${domain}.` : `نتيجة بحث Yandex من ${domain}.`),
+        date: formatPublishedDisplay(ts, lang),
+        publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+        timestamp: ts > 0 ? ts : undefined,
+        thumbnail: inlineThumb,
+        isVideo: isVid || undefined,
+        videoUrl: isVid ? href : undefined,
+        source: 'web',
+        engine: 'yandex',
+        engineLabel: 'Yandex',
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+// Fetch real community discussions from Reddit, Hacker News, and Bing forum queries
+async function fetchDiscussionsResults(
+  query: string,
+  limit = 12,
+  lang: 'ar' | 'en' = 'ar',
+  page = 1,
+  timeSort = 'all'
+): Promise<SerpWebItem[]> {
+  const results: SerpWebItem[] = [];
+  const seen = new Set<string>();
+  const pushItem = (item: SerpWebItem) => {
+    const key = item.url.replace(/\/+$/, '').toLowerCase();
+    if (!item.url || seen.has(key)) return;
+    seen.add(key);
+    results.push(item);
+  };
+
+  const hnPage = Math.max(0, page - 1);
+  const redditSort = timeSort !== 'all' ? 'new' : 'relevance';
+  const redditUrl = `https://www.reddit.com/search.json?q=${encodeURIComponent(query)}&sort=${redditSort}&limit=8`;
+  const hnEndpoint = timeSort !== 'all' ? 'search_by_date' : 'search';
+  const hnUrl = `https://hn.algolia.com/api/v1/${hnEndpoint}?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=6&page=${hnPage}`;
+  const forumBingQuery = `${query} (site:reddit.com OR site:stackoverflow.com OR site:quora.com OR site:news.ycombinator.com OR منتدى)`;
+
+  const [redditJson, hnJson, bingForum] = await Promise.all([
+    resolveWithTimeout(fetchJsonWithTimeout(redditUrl, 2200), 2400, null),
+    resolveWithTimeout(fetchJsonWithTimeout(hnUrl, 2200), 2400, null),
+    resolveWithTimeout(fetchBingWebResults(forumBingQuery, 8, lang, true, timeSort, page), 2400, []),
+  ]);
+
+  const redditChildren = Array.isArray(redditJson?.data?.children) ? redditJson.data.children : [];
+  for (const ch of redditChildren) {
+    const d = ch?.data;
+    if (!d?.permalink || !d?.title) continue;
+    const url = `https://www.reddit.com${d.permalink}`;
+    const snippet = stripHtml(String(d.selftext || '')).slice(0, 220) || `r/${d.subreddit || 'reddit'} · ${d.num_comments || 0} comments`;
+    const ts = typeof d.created_utc === 'number' && d.created_utc > 0 ? d.created_utc * 1000 : 0;
+    const thumb = isUsableThumbUrl(typeof d.thumbnail === 'string' ? d.thumbnail : undefined);
+    pushItem({
+      title: String(d.title),
+      url,
+      domain: 'reddit.com',
+      siteName: d.subreddit ? `r/${d.subreddit}` : 'Reddit',
+      snippet,
+      date: formatPublishedDisplay(ts, lang),
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
+      thumbnail: thumb,
+      source: 'discussion',
+      author: d.author ? `u/${d.author}` : undefined,
+      points: typeof d.score === 'number' ? d.score : undefined,
+      commentsCount: typeof d.num_comments === 'number' ? d.num_comments : undefined,
+    });
+  }
+
+  const hnHits = Array.isArray(hnJson?.hits) ? hnJson.hits : [];
+  for (const hit of hnHits) {
+    if (!hit?.objectID || !hit?.title) continue;
+    const url = hit.url && /^https?:\/\//i.test(hit.url)
+      ? hit.url
+      : `https://news.ycombinator.com/item?id=${hit.objectID}`;
+    const ts = typeof hit.created_at_i === 'number' && hit.created_at_i > 0 ? hit.created_at_i * 1000 : 0;
+    pushItem({
+      title: String(hit.title),
+      url,
+      domain: extractDomain(url) || 'news.ycombinator.com',
+      siteName: 'Hacker News',
+      snippet: hit.story_text
+        ? stripHtml(String(hit.story_text)).slice(0, 200)
+        : lang === 'en'
+        ? `Community discussion with ${hit.num_comments || 0} comments and ${hit.points || 0} points.`
+        : `نقاش تقني يضم ${hit.num_comments || 0} تعليقاً و${hit.points || 0} نقطة تفاعل.`,
+      date: formatPublishedDisplay(ts, lang),
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
+      source: 'discussion',
+      author: hit.author || undefined,
+      points: typeof hit.points === 'number' ? hit.points : undefined,
+      commentsCount: typeof hit.num_comments === 'number' ? hit.num_comments : undefined,
+    });
+  }
+
+  for (const b of bingForum) {
+    pushItem({ ...b, source: 'discussion' });
+  }
+
+  return results.slice(0, limit);
+}
+
+// Fast optional Gemini Google Search Grounding extracting ALL url_citation / groundingChunks & webSearchQueries
+async function fetchGeminiGroundingResults(
+  query: string,
+  lang: 'ar' | 'en',
+  timeSort = 'all'
+): Promise<{ sources: SerpWebItem[]; webSearchQueries: string[] }> {
+  const ai = Date.now() > geminiCooldownUntil ? getGeminiClient() : null;
+  if (!ai) return { sources: [], webSearchQueries: [] };
+  try {
+    const recencyInstruction =
+      'Current Date: 2027-01-01. Fetch live, real-time web results published today and recently, ordered newest first.';
+    const interaction: any = await ai.interactions.create({
+      model: 'gemini-helium',
+      input:
+        (lang === 'en'
+          ? `Find live, real-time news and authoritative web pages for: "${query}".`
+          : `ابحث عن أحدث الأخبار وصفحات الويب الحية والموثوقة لـ: "${query}".`) + ` ${recencyInstruction}`,
+      tools: [{ type: 'google_search' }],
+      generation_config: {
+        thinking_level: 'minimal',
+      },
+      store: false,
+    });
+
+    const sources: SerpWebItem[] = [];
+    const webSearchQueries: string[] = [];
+    const seenUrls = new Set<string>();
+    const addSource = (rawUrl: string, rawTitle?: string, rawSnippet?: string) => {
+      if (!rawUrl || !/^https?:\/\//i.test(rawUrl) || seenUrls.has(rawUrl)) return;
+      seenUrls.add(rawUrl);
+      const domain = extractDomain(rawUrl);
+      if (!domain) return;
+      sources.push({
+        title: (rawTitle || domain).trim(),
+        url: rawUrl,
+        domain,
+        siteName: domain,
+        snippet:
+          rawSnippet ||
+          (lang === 'en' ? `Verified Google Search source from ${domain}.` : `مصدر موثّق عبر بحث Google من ${domain}.`),
+        source: 'grounding',
+        engine: 'google',
+        engineLabel: 'Google',
+      });
+    };
+
+    for (const step of interaction?.steps ?? []) {
+      if (step?.type === 'model_output') {
+        for (const block of step.content ?? []) {
+          if (block?.type === 'text') {
+            for (const ann of block.annotations ?? []) {
+              if (ann?.type === 'url_citation' && ann.url) {
+                addSource(ann.url, ann.title);
+              }
+            }
+          }
+        }
+      }
+      if (Array.isArray(step?.queries)) {
+        for (const q of step.queries) {
+          if (typeof q === 'string' && q.trim() && !webSearchQueries.includes(q.trim())) {
+            webSearchQueries.push(q.trim());
+          }
+        }
+      }
+      const chunks = step?.grounding_metadata?.groundingChunks || step?.groundingMetadata?.groundingChunks;
+      if (Array.isArray(chunks)) {
+        for (const ch of chunks) {
+          if (ch?.web?.uri) addSource(ch.web.uri, ch.web.title);
+        }
+      }
+      const wsQueries = step?.grounding_metadata?.webSearchQueries || step?.groundingMetadata?.webSearchQueries;
+      if (Array.isArray(wsQueries)) {
+        for (const q of wsQueries) {
+          if (typeof q === 'string' && q.trim() && !webSearchQueries.includes(q.trim())) {
+            webSearchQueries.push(q.trim());
+          }
+        }
+      }
+    }
+
+    // Also inspect top-level groundingMetadata if SDK attaches it there
+    const topChunks = interaction?.groundingMetadata?.groundingChunks;
+    if (Array.isArray(topChunks)) {
+      for (const ch of topChunks) {
+        if (ch?.web?.uri) addSource(ch.web.uri, ch.web.title);
+      }
+    }
+    const topQueries = interaction?.groundingMetadata?.webSearchQueries;
+    if (Array.isArray(topQueries)) {
+      for (const q of topQueries) {
+        if (typeof q === 'string' && q.trim() && !webSearchQueries.includes(q.trim())) {
+          webSearchQueries.push(q.trim());
+        }
+      }
+    }
+
+    return { sources, webSearchQueries };
+  } catch (err: any) {
+    const info = getCleanErrorInfo(err);
+    if (info.status === 429) {
+      geminiCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+    return { sources: [], webSearchQueries: [] };
   }
 }
 
@@ -7976,27 +9084,29 @@ async function fetchBingImagesAndPages(
   const adltParam = safeSearchOff ? 'off' : 'strict';
   const adltCookie = safeSearchOff ? 'ADLT=OFF&' : 'ADLT=STRICT&';
 
-  for (const att of attempts) {
+  for (let i = 0; i < Math.min(attempts.length, 2); i++) {
+    const att = attempts[i];
     if (images.length >= limit) break;
     const url = `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}`;
     const extraHeaders = {
       Cookie: `SRCHHPGUSR=${adltCookie}CW=1366&CH=768&CC=${att.cc}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1; SRCHUSR=DOB=20250101`,
     };
-    const html = await fetchTextWithTimeout(url, 3800, att.ua, extraHeaders);
+    const html = await fetchTextWithTimeout(url, i === 0 ? 2200 : 1700, att.ua, extraHeaders);
     if (html) {
       parseBingImageAsyncHtml(html, query, lang, images, pages, seenImg, seenPage);
     }
-    if (images.length >= Math.min(limit, 10)) break;
+    if (images.length >= Math.min(limit, 6)) break;
   }
 
-  return { images: images.slice(0, limit), pages: pages.slice(0, 14) };
+  return { images: images.slice(0, limit), pages: pages.slice(0, 12) };
 }
 
 function parseBingVideoAsyncHtml(
   html: string,
   query: string,
   videos: SerpVideoItem[],
-  seen: Set<string>
+  seen: Set<string>,
+  lang: 'ar' | 'en' = 'ar'
 ): void {
   const matches = html.matchAll(/vrhm="([^"]+)"/g);
   for (const match of matches) {
@@ -8019,6 +9129,16 @@ function parseBingVideoAsyncHtml(
       const thumb =
         typeof obj.smturl === 'string' && obj.smturl.startsWith('http') ? obj.smturl : fallbackThumb;
 
+      const idx = match.index || 0;
+      const nearHtml = stripHtml(decodeHtmlEntities(html.slice(idx, idx + 1500)));
+      const rawUploadDate =
+        typeof obj.d === 'string'
+          ? obj.d
+          : typeof obj.pub === 'string'
+          ? obj.pub
+          : undefined;
+      const ts = parseRecencyScore(rawUploadDate, nearHtml);
+
       videos.push({
         title: stripHtml(decodeHtmlEntities(obj.vt || obj.t || query)),
         url: videoUrl,
@@ -8027,6 +9147,8 @@ function parseBingVideoAsyncHtml(
         thumbnail: thumb,
         channel: channelRaw || undefined,
         youtubeId: ytId,
+        publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+        timestamp: ts > 0 ? ts : undefined,
       });
     } catch {
       // skip malformed item
@@ -8039,7 +9161,8 @@ async function fetchBingVideos(
   shortsOnly = false,
   limit = 16,
   lang: 'ar' | 'en' = 'ar',
-  safeSearchOff = true
+  safeSearchOff = true,
+  timeSort = 'all'
 ): Promise<SerpVideoItem[]> {
   const searchQuery = shortsOnly ? `${query} shorts` : query;
   const videos: SerpVideoItem[] = [];
@@ -8066,18 +9189,41 @@ async function fetchBingVideos(
 
   const adltParam = safeSearchOff ? 'off' : 'strict';
   const adltCookie = safeSearchOff ? 'ADLT=OFF&' : 'ADLT=STRICT&';
+  const ageFilter =
+    timeSort === 'day'
+      ? '&qft=+filterui:videoage-lt1440'
+      : timeSort === 'week' || timeSort === 'latest'
+      ? '&qft=+filterui:videoage-lt10080'
+      : timeSort === 'month'
+      ? '&qft=+filterui:videoage-lt43200'
+      : '';
 
-  for (const att of attempts) {
+  for (let i = 0; i < Math.min(attempts.length, 2); i++) {
+    const att = attempts[i];
     if (videos.length >= limit) break;
-    const url = `https://www.bing.com/videos/asyncv2?q=${encodeURIComponent(searchQuery)}&async=content&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}`;
+    const url = `https://www.bing.com/videos/asyncv2?q=${encodeURIComponent(searchQuery)}&async=content&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}${ageFilter}`;
     const extraHeaders = {
       Cookie: `SRCHHPGUSR=${adltCookie}CW=1366&CH=768&CC=${att.cc}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1; SRCHUSR=DOB=20250101`,
     };
-    const html = await fetchTextWithTimeout(url, 3800, att.ua, extraHeaders);
+    const html = await fetchTextWithTimeout(url, i === 0 ? 2200 : 1700, att.ua, extraHeaders);
     if (html) {
-      parseBingVideoAsyncHtml(html, query, videos, seen);
+      parseBingVideoAsyncHtml(html, query, videos, seen, lang);
     }
-    if (videos.length >= Math.min(limit, 8)) break;
+    if (videos.length >= Math.min(limit, 5)) break;
+  }
+
+  // Fallback without ageFilter if time-filtered video search came back sparse
+  if (videos.length < 3 && ageFilter) {
+    const att = attempts[0];
+    const url = `https://www.bing.com/videos/asyncv2?q=${encodeURIComponent(searchQuery)}&async=content&first=0&count=${limit}&mkt=${att.mkt}&adlt=${adltParam}&cc=${att.cc}`;
+    const html = await fetchTextWithTimeout(url, 1700, att.ua, {
+      Cookie: `SRCHHPGUSR=${adltCookie}CW=1366&CH=768&CC=${att.cc}; BCP=AD=1&AL=1&SM=1; MSCC=1; MUIDB=1; _SS=SID=1`,
+    });
+    if (html) parseBingVideoAsyncHtml(html, query, videos, seen, lang);
+  }
+
+  if (timeSort !== 'all') {
+    videos.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   }
 
   return videos.slice(0, limit);
@@ -8089,7 +9235,7 @@ async function fetchBingNewsRss(
   lang: 'ar' | 'en' = 'ar'
 ): Promise<SerpWebItem[]> {
   const url = `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss&setlang=${lang}`;
-  const xml = await fetchTextWithTimeout(url, 5500);
+  const xml = await fetchTextWithTimeout(url, 2400);
   if (!xml) return [];
 
   const items: SerpWebItem[] = [];
@@ -8098,8 +9244,15 @@ async function fetchBingNewsRss(
     const block = match[1];
     const title = stripHtml(decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || ''));
     const rawLink = decodeHtmlEntities(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '').trim();
-    const desc = stripHtml(decodeHtmlEntities(block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || ''));
+    const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+    const desc = stripHtml(decodeHtmlEntities(rawDesc));
     const pubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1];
+
+    // Extract RSS media thumbnail if present
+    const mediaThumb =
+      block.match(/<(?:media:thumbnail|media:content|enclosure|News:Image)[^>]+url=["']([^"']+)["']/i)?.[1] ||
+      block.match(/<News:Image>([^<]+)<\/News:Image>/i)?.[1] ||
+      extractInlineImageFromHtml(decodeHtmlEntities(rawDesc));
 
     // Unwrap Bing apiclick redirect to get the direct real publisher URL
     let realUrl = rawLink;
@@ -8114,20 +9267,20 @@ async function fetchBingNewsRss(
     if (!realUrl || !realUrl.startsWith('http') || seen.has(realUrl)) continue;
     seen.add(realUrl);
     const domain = extractDomain(realUrl);
+    const ts = parseRecencyScore(pubDate, desc);
     items.push({
       title: title || domain,
       url: realUrl,
       domain,
       siteName: domain,
       snippet: desc,
-      date: pubDate
-        ? new Date(pubDate).toLocaleDateString(lang === 'en' ? 'en-US' : 'ar-SA', {
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-          })
-        : undefined,
+      date: formatPublishedDisplay(ts, lang, pubDate ? pubDate.trim() : undefined),
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
+      thumbnail: isUsableThumbUrl(mediaThumb ? decodeHtmlEntities(mediaThumb) : undefined),
       source: 'news',
+      engine: 'bing',
+      engineLabel: 'Bing',
     });
     if (items.length >= limit) break;
   }
@@ -8144,7 +9297,7 @@ async function fetchGoogleNewsRss(
   const gl = safeSearchOff ? 'US' : (lang === 'en' ? 'US' : 'SA');
   const ceid = safeSearchOff ? 'US:en' : (lang === 'en' ? 'US:en' : 'SA:ar');
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
-  const xml = await fetchTextWithTimeout(url, 5500);
+  const xml = await fetchTextWithTimeout(url, 2400);
   if (!xml) return [];
 
   const items: SerpWebItem[] = [];
@@ -8158,14 +9311,18 @@ async function fetchGoogleNewsRss(
     const sourceName = stripHtml(decodeHtmlEntities(sourceMatch?.[2] || ''));
     const sourceUrl = sourceMatch?.[1] || link;
     const domain = extractDomain(sourceUrl) || 'news.google.com';
+    const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+    const mediaThumb =
+      block.match(/<(?:media:thumbnail|media:content|enclosure)[^>]+url=["']([^"']+)["']/i)?.[1] ||
+      extractInlineImageFromHtml(decodeHtmlEntities(rawDesc));
 
     if (!link || !link.startsWith('http') || seen.has(link)) continue;
     seen.add(link);
 
-    // Strip trailing " - SourceName" from Google News title
     const cleanTitle = sourceName && titleRaw.endsWith(` - ${sourceName}`)
       ? titleRaw.slice(0, -(` - ${sourceName}`).length)
       : titleRaw;
+    const ts = parseRecencyScore(pubDate);
 
     items.push({
       title: cleanTitle || titleRaw,
@@ -8176,14 +9333,13 @@ async function fetchGoogleNewsRss(
         lang === 'en'
           ? `Latest news coverage from ${sourceName || domain}.`
           : `تغطية إخبارية حديثة من ${sourceName || domain}.`,
-      date: pubDate
-        ? new Date(pubDate).toLocaleDateString(lang === 'en' ? 'en-US' : 'ar-SA', {
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-          })
-        : undefined,
+      date: formatPublishedDisplay(ts, lang, pubDate ? pubDate.trim() : undefined),
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
+      thumbnail: isUsableThumbUrl(mediaThumb ? decodeHtmlEntities(mediaThumb) : undefined),
       source: 'news',
+      engine: 'google',
+      engineLabel: 'Google',
     });
     if (items.length >= limit) break;
   }
@@ -8204,6 +9360,7 @@ async function fetchOpenLibraryBooks(query: string, limit = 10): Promise<SerpWeb
     const workKey = typeof doc.key === 'string' ? doc.key : '';
     const url = workKey ? `https://openlibrary.org${workKey}` : `https://openlibrary.org/search?q=${encodeURIComponent(title)}`;
     const thumb = doc.cover_i ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg` : undefined;
+    const ts = year && /^\d{4}$/.test(year) ? Date.parse(`${year}-01-01`) : 0;
     return {
       title,
       url,
@@ -8211,6 +9368,8 @@ async function fetchOpenLibraryBooks(query: string, limit = 10): Promise<SerpWeb
       siteName: 'Open Library',
       snippet: `${author ? `المؤلف: ${author}. ` : ''}${year ? `سنة النشر: ${year}. ` : ''}${doc.edition_count ? `عدد الطبعات: ${doc.edition_count}.` : 'كتاب ومصدر مرجعي مفتوح.'}`,
       date: year,
+      publishedDate: ts > 0 ? new Date(ts).toISOString() : undefined,
+      timestamp: ts > 0 ? ts : undefined,
       author,
       thumbnail: thumb,
       source: 'book',
@@ -8218,19 +9377,146 @@ async function fetchOpenLibraryBooks(query: string, limit = 10): Promise<SerpWeb
   });
 }
 
-// Structured real-time multi-vertical bilingual Web SERP endpoint (/api/web-serp?q=...&tab=...&lang=ar|en|auto&timeSort=...&datasaver=1)
+// Fast parallel <head> enrichment for og:image thumbnails and article:published_time / datePublished
+async function enrichResultsWithOgAndDates(
+  items: SerpWebItem[],
+  lang: 'ar' | 'en',
+  maxInspect = 8
+): Promise<void> {
+  const candidates = items
+    .filter((item) => (!item.thumbnail || !item.timestamp) && !/youtube\.com|youtu\.be|news\.google\.com/i.test(item.url))
+    .slice(0, maxInspect);
+  if (candidates.length === 0) return;
+
+  await Promise.all(
+    candidates.map(async (item) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1150);
+      try {
+        const res = await fetch(item.url, {
+          signal: controller.signal,
+          redirect: 'follow',
+          headers: {
+            'User-Agent': DESKTOP_CHROME_UA,
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+            'Accept-Language': lang === 'en' ? 'en-US,en;q=0.9' : 'ar-SA,ar;q=0.9,en;q=0.7',
+          },
+        });
+        if (!res.ok) return;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('text/html') && !ct.includes('xhtml')) return;
+
+        let headText = '';
+        if (res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          while (headText.length < 40_000) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            headText += decoder.decode(value, { stream: true });
+            if (/<\/head>/i.test(headText)) break;
+          }
+          reader.cancel().catch(() => {});
+        } else {
+          headText = (await res.text()).slice(0, 40_000);
+        }
+
+        if (!item.thumbnail) {
+          const rawOgImg =
+            headText.match(/<meta[^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+            headText.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|og:image:secure_url|twitter:image|twitter:image:src)["']/i)?.[1] ||
+            headText.match(/<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/i)?.[1];
+          if (rawOgImg) {
+            try {
+              const resolved = new URL(decodeHtmlEntities(rawOgImg.trim()), res.url || item.url).toString();
+              const cleanThumb = isUsableThumbUrl(resolved);
+              if (cleanThumb) item.thumbnail = cleanThumb;
+            } catch {
+              // ignore invalid relative og:image
+            }
+          }
+        }
+
+        if (!item.timestamp) {
+          const rawPub =
+            headText.match(/<meta[^>]+(?:property|name)=["'](?:article:published_time|og:updated_time|article:modified_time|publishdate|pubdate|date|dc\.date\.issued|sailthru\.date)["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+            headText.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:article:published_time|og:updated_time|article:modified_time|publishdate|pubdate|date|dc\.date\.issued|sailthru\.date)["']/i)?.[1] ||
+            headText.match(/"datePublished"\s*:\s*"([^"]+)"/i)?.[1] ||
+            headText.match(/<time[^>]+datetime=["']([^"']+)["']/i)?.[1];
+          if (rawPub) {
+            const ts = parseRecencyScore(decodeHtmlEntities(rawPub.trim()));
+            if (ts > 0) {
+              item.timestamp = ts;
+              item.publishedDate = new Date(ts).toISOString();
+              item.date = formatPublishedDisplay(ts, lang, item.date);
+            }
+          }
+        }
+      } catch {
+        // fast abort / timeout ignored
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+}
+
+function compactSerpItem(item: SerpWebItem): SerpWebItem {
+  const compact: SerpWebItem = {
+    title: item.title.length > 160 ? `${item.title.slice(0, 157)}...` : item.title,
+    url: item.url,
+    domain: item.domain,
+    siteName: item.siteName,
+    snippet: item.snippet.length > 240 ? `${item.snippet.slice(0, 237)}...` : item.snippet,
+  };
+  if (item.date) compact.date = item.date;
+  if (item.publishedDate) compact.publishedDate = item.publishedDate;
+  if (typeof item.timestamp === 'number' && item.timestamp > 0) compact.timestamp = item.timestamp;
+  if (item.source) compact.source = item.source;
+  if (item.engine) compact.engine = item.engine;
+  if (item.engineLabel) compact.engineLabel = item.engineLabel;
+  if (item.thumbnail) compact.thumbnail = item.thumbnail;
+  if (item.isVideo) compact.isVideo = item.isVideo;
+  if (item.videoDuration) compact.videoDuration = item.videoDuration;
+  if (item.videoUrl) compact.videoUrl = item.videoUrl;
+  if (item.author) compact.author = item.author;
+  if (typeof item.points === 'number') compact.points = item.points;
+  if (typeof item.commentsCount === 'number') compact.commentsCount = item.commentsCount;
+  return compact;
+}
+
+// Fast comprehensive multi-vertical bilingual Web SERP endpoint with unified & per-engine routing (Google/Bing/Brave/DDG/Wikipedia/Yandex) + pagination
 app.get('/api/web-serp', async (req, res) => {
   const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const rawTab = typeof req.query.tab === 'string' ? req.query.tab.trim() : 'all';
   const rawLang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'auto';
+  const rawEngine = typeof req.query.engine === 'string' ? req.query.engine.trim().toLowerCase() : 'all';
+  const engine: 'all' | 'google' | 'bing' | 'brave' | 'duckduckgo' | 'wikipedia' | 'yandex' =
+    rawEngine === 'all' ||
+    rawEngine === 'yandex' ||
+    rawEngine === 'bing' ||
+    rawEngine === 'brave' ||
+    rawEngine === 'duckduckgo' ||
+    rawEngine === 'ddg' ||
+    rawEngine === 'wikipedia' ||
+    rawEngine === 'wiki' ||
+    rawEngine === 'google'
+      ? rawEngine === 'ddg'
+        ? 'duckduckgo'
+        : rawEngine === 'wiki'
+        ? 'wikipedia'
+        : rawEngine
+      : 'all';
   const rawTimeSort = typeof req.query.timeSort === 'string' ? req.query.timeSort.trim() : 'all';
+  const rawPage = Number(req.query.page || 1);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(10, Math.floor(rawPage)) : 1;
   const allowedTimeSorts = new Set(['all', 'latest', 'day', 'week', 'month', 'year']);
   const timeSort = allowedTimeSorts.has(rawTimeSort) ? rawTimeSort : 'all';
   const dataSaver = req.query.datasaver === '1';
   const unlock = req.query.unlock !== '0';
   const safeSearchOff = req.query.safesearch !== 'on';
   const skipAi = req.query.skipAi === '1' || dataSaver;
-  const allowedTabs = new Set(['ai', 'all', 'images', 'videos', 'news', 'shorts', 'web', 'books', 'finance']);
+  const allowedTabs = new Set(['ai', 'all', 'discussions', 'images', 'videos', 'news', 'shorts', 'web', 'books', 'finance']);
   const tab = allowedTabs.has(rawTab) ? rawTab : 'all';
 
   if (!rawQuery) {
@@ -8243,254 +9529,455 @@ app.get('/api/web-serp', async (req, res) => {
   const dir: 'rtl' | 'ltr' = effectiveLang === 'ar' ? 'rtl' : 'ltr';
   const mkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasArabic ? 'ar-SA' : 'en-GB';
 
-  const serpCacheKey = `${rawQuery.toLowerCase()}::${tab}::${effectiveLang}::${timeSort}::${dataSaver ? 'ds1' : 'ds0'}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}`;
+  const serpCacheKey = `${rawQuery.toLowerCase()}::${engine}::${tab}::${effectiveLang}::${timeSort}::${dataSaver ? 'ds1' : 'ds0'}::${unlock ? 'u' : 's'}::${safeSearchOff ? 'ss0' : 'ss1'}::p${page}`;
   const cachedSerp = serpResponseCache.get(serpCacheKey);
   if (cachedSerp) {
     res.setHeader('X-Cache', 'HIT');
-    res.setHeader('Cache-Control', 'public, max-age=120');
+    res.setHeader('Cache-Control', 'public, max-age=180');
     return res.json(cachedSerp);
   }
 
-  try {
-    const timestamp = new Date().toLocaleTimeString(effectiveLang === 'en' ? 'en-US' : 'ar-SA', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-    const bingAgeParam =
-      timeSort === 'latest' || timeSort === 'day'
-        ? '&qft=+filterui:age-1d'
-        : timeSort === 'week'
-        ? '&qft=+filterui:age-1w'
-        : timeSort === 'month'
-        ? '&qft=+filterui:age-1m'
-        : timeSort === 'year'
-        ? '&qft=+filterui:age-1y'
-        : '';
-    const directCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasArabic ? 'SA' : 'GB';
-    const directSetLang = hasArabic ? 'ar' : 'en';
-    const directGatewayUrl = `https://www.bing.com/search?q=${encodeURIComponent(rawQuery)}&mkt=${mkt}&cc=${directCc}&setlang=${directSetLang}${safeSearchOff ? '&adlt=off' : ''}${bingAgeParam}`;
-
-    const relatedPromise = fetchSuggestQueries(rawQuery, effectiveLang);
-    let results: SerpWebItem[] = [];
-    let images: SerpImageItem[] = [];
-    let videos: SerpVideoItem[] = [];
-
-    if (tab === 'images') {
-      const [imgData, relVideos] = await Promise.all([
-        fetchBingImagesAndPages(rawQuery, dataSaver ? 16 : 30, effectiveLang, safeSearchOff),
-        dataSaver ? Promise.resolve([]) : fetchBingVideos(rawQuery, false, 8, effectiveLang, safeSearchOff),
-      ]);
-      images = imgData.images;
-      results = imgData.pages;
-      videos = relVideos;
-    } else if (tab === 'videos' || tab === 'shorts') {
-      const [vidData, relImgs] = await Promise.all([
-        fetchBingVideos(rawQuery, tab === 'shorts', dataSaver ? 12 : 20, effectiveLang, safeSearchOff),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 12, effectiveLang, safeSearchOff),
-      ]);
-      videos = vidData;
-      images = relImgs.images;
-      results = relImgs.pages.slice(0, 8);
-    } else if (tab === 'news') {
-      const [bingNews, googleNews, relImgs] = await Promise.all([
-        fetchBingNewsRss(rawQuery, dataSaver ? 8 : 10, effectiveLang),
-        fetchGoogleNewsRss(rawQuery, dataSaver ? 6 : 8, effectiveLang, safeSearchOff),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 10, effectiveLang, safeSearchOff),
-      ]);
-      images = relImgs.images;
-      const seen = new Set<string>();
-      for (const item of [...googleNews, ...bingNews]) {
-        if (!seen.has(item.url)) {
-          seen.add(item.url);
-          results.push(item);
-        }
-      }
-    } else if (tab === 'books') {
-      results = await fetchOpenLibraryBooks(rawQuery, dataSaver ? 8 : 12);
-    } else if (tab === 'finance') {
-      const financeQuery =
-        effectiveLang === 'en'
-          ? `${rawQuery} stock price finance market news`
-          : `${rawQuery} سعر سهم مال أخبار مالية`;
-      const [bingNews, imgPages] = await Promise.all([
-        fetchBingNewsRss(financeQuery, 8, effectiveLang),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(financeQuery, 10, effectiveLang, safeSearchOff),
-      ]);
-      images = imgPages.images;
-      const seen = new Set<string>();
-      for (const item of [...bingNews, ...imgPages.pages]) {
-        if (!seen.has(item.url)) {
-          seen.add(item.url);
-          results.push(item);
-        }
-      }
-    } else {
-      // 'all', 'ai', 'web' — aggregate direct site + Bing + DuckDuckGo (unfiltered) + Brave fallback + News + Wikipedia
-      const includeNews = tab === 'all' || tab === 'ai' || timeSort !== 'all';
-      const [directSite, bingOrganic, ddgOrganic, wikiDdg, bingImgPages, bingNews, googleNews, bingVideos] = await Promise.all([
-        fetchDirectSiteMatch(rawQuery, effectiveLang),
-        fetchBingWebResults(rawQuery, dataSaver ? 10 : 14, effectiveLang, safeSearchOff, timeSort),
-        !dataSaver ? fetchDuckDuckGoWebResults(rawQuery, 10, effectiveLang, safeSearchOff, timeSort) : Promise.resolve([]),
-        fetchLiveWebSources(rawQuery),
-        dataSaver ? Promise.resolve({ images: [], pages: [] }) : fetchBingImagesAndPages(rawQuery, 16, effectiveLang, safeSearchOff),
-        includeNews ? fetchBingNewsRss(rawQuery, timeSort !== 'all' ? 8 : 5, effectiveLang) : Promise.resolve([]),
-        timeSort !== 'all' ? fetchGoogleNewsRss(rawQuery, 8, effectiveLang, safeSearchOff) : Promise.resolve([]),
-        !dataSaver && (tab === 'all' || tab === 'web') ? fetchBingVideos(rawQuery, false, 10, effectiveLang, safeSearchOff) : Promise.resolve([]),
-      ]);
-
-      let braveOrganic: SerpWebItem[] = [];
-      if (bingOrganic.length + ddgOrganic.length < 4 && !dataSaver) {
-        braveOrganic = await fetchBraveWebResults(rawQuery, 10, effectiveLang, safeSearchOff, timeSort);
-      }
-
-      images = bingImgPages.images.slice(0, dataSaver ? 8 : 16);
-      videos = bingVideos.slice(0, dataSaver ? 6 : 10);
-
-      const seen = new Set<string>();
-      const pushUnique = (item: SerpWebItem) => {
-        if (!item.url || seen.has(item.url)) return;
-        seen.add(item.url);
-        results.push(item);
-      };
-
-      if (timeSort !== 'all') {
-        for (const gn of googleNews) pushUnique(gn);
-        for (const bn of bingNews) pushUnique(bn);
-      }
-      if (directSite && timeSort === 'all') {
-        pushUnique(directSite);
-      }
-      for (const org of bingOrganic) {
-        pushUnique(org);
-      }
-      for (const ddgItem of ddgOrganic) {
-        pushUnique(ddgItem);
-      }
-      for (const braveItem of braveOrganic) {
-        pushUnique(braveItem);
-      }
-      if (directSite && timeSort !== 'all') {
-        pushUnique(directSite);
-      }
-      for (const page of bingImgPages.pages) {
-        pushUnique(page);
-      }
-      for (const src of wikiDdg) {
-        pushUnique({
-          title: src.title,
-          url: src.url,
-          domain: src.domain,
-          siteName: src.domain.includes('wikipedia')
-            ? effectiveLang === 'en'
-              ? 'Wikipedia'
-              : 'ويكيبيديا'
-            : src.domain,
-          snippet: src.snippet,
-          source: 'wiki',
-        });
-      }
-      if (timeSort === 'all') {
-        for (const newsItem of bingNews) {
-          pushUnique(newsItem);
-        }
-      }
-      results = results.slice(0, dataSaver ? 14 : 22);
-    }
-
-    // Sort newest-first when a recency filter or news tab is active
-    if (timeSort !== 'all' || tab === 'news') {
-      results.sort((a, b) => {
-        const sa = parseRecencyScore(a.date, a.snippet);
-        const sb = parseRecencyScore(b.date, b.snippet);
-        return sb - sa;
+  let workPromise = inFlightSerpRequests.get(serpCacheKey);
+  if (!workPromise) {
+    workPromise = (async () => {
+      const timestamp = new Date().toLocaleTimeString(effectiveLang === 'en' ? 'en-US' : 'ar-SA', {
+        hour: '2-digit',
+        minute: '2-digit',
       });
-    }
+      const encQ = encodeURIComponent(rawQuery);
+      const directGatewayUrl =
+        engine === 'yandex'
+          ? `https://yandex.com/search/?text=${encQ}`
+          : engine === 'bing'
+          ? `https://www.bing.com/search?q=${encQ}`
+          : engine === 'brave'
+          ? `https://search.brave.com/search?q=${encQ}`
+          : engine === 'duckduckgo'
+          ? `https://duckduckgo.com/?q=${encQ}`
+          : engine === 'wikipedia'
+          ? `https://${effectiveLang === 'en' ? 'en' : 'ar'}.wikipedia.org/w/index.php?search=${encQ}`
+          : `https://www.google.com/search?q=${encQ}`;
 
-    const relatedSearches = dataSaver ? (await relatedPromise).slice(0, 5) : await relatedPromise;
+      const relatedPromise = page === 1
+        ? resolveWithTimeout(fetchSuggestQueries(rawQuery, effectiveLang), 1500, [] as string[])
+        : Promise.resolve([] as string[]);
+      let results: SerpWebItem[] = [];
+      let images: SerpImageItem[] = [];
+      let videos: SerpVideoItem[] = [];
+      let discussions: SerpWebItem[] = [];
+      let webSearchQueries: string[] = [];
 
-    // Build an instant factual bilingual overview directly from the real retrieved live web results
-    const buildFastOverview = (): string => {
-      if (results.length === 0) return '';
-      const wikiLead = results.find((r) => r.source === 'wiki' && r.snippet.length > 40);
-      const lead = wikiLead || results[0];
-      const lines: string[] = [];
-      lines.push(`**${rawQuery}**: ${lead.snippet || lead.title}`);
-      lines.push('');
-      lines.push(
-        effectiveLang === 'en'
-          ? '### Key Highlights & Direct Sources'
-          : '### أبرز المعلومات والمصادر المباشرة'
-      );
-      for (const r of results.slice(0, tab === 'ai' ? 6 : 4)) {
-        const cleanSnippet = r.snippet && r.snippet.length > 15 ? ` — ${r.snippet.slice(0, 140)}` : '';
-        lines.push(`- **${r.title}** (${r.siteName || r.domain})${cleanSnippet}`);
-      }
-      return lines.join('\n');
-    };
-
-    // Synthesize concise AI Overview on 'all' or 'ai' tab unless skipped or cooling down after 429
-    let aiOverview = '';
-    if (!skipAi && (tab === 'all' || tab === 'ai')) {
-      const ai = Date.now() > geminiCooldownUntil ? getGeminiClient() : null;
-      if (ai) {
-        try {
-          const snippets = results
-            .slice(0, 7)
-            .map((r, i) => `[${i + 1}] ${r.title} (${r.domain}): ${r.snippet}`)
-            .join('\n');
-          const promptText =
-            effectiveLang === 'en'
-              ? `Search query: "${rawQuery}"\n\nLive web results:\n${snippets || 'No snippets available.'}\n\nProvide a concise, well-structured English summary with key bullet points. Do not fabricate URLs.`
-              : `عبارة البحث: "${rawQuery}"\n\nالنتائج الحقيقية المجلوبة الآن من الويب:\n${snippets || 'لا توجد مقتطفات كافية.'}\n\nقدّم فقرة تعريفية مركزة تليها نقاط مختصرة واضحة دون اختلاق روابط.`;
-
-          const aiPromise = ai.interactions.create({
-            model: 'gemini-helium',
-            input: promptText,
-            system_instruction:
-              effectiveLang === 'en'
-                ? 'You are the AI Overview engine inside Alaghalab Browser. Respond in crisp, accurate English.'
-                : 'أنت محرك النبذة الذكية (AI Overview) في متصفح Alaghalab. اكتب باللغة العربية الفصحى الواضحة والمهنية.',
-            generation_config: {
-              thinking_level: 'low',
-            },
-            store: false,
-          });
-
-          const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('ai-overview-timeout')), 3500)
-          );
-          const interaction = await Promise.race([aiPromise, timeoutPromise]);
-          aiOverview = interaction.output_text?.trim() || '';
-        } catch (aiErr: any) {
-          const info = getCleanErrorInfo(aiErr);
-          if (info.status === 429 || info.message === 'ai-overview-timeout') {
-            geminiCooldownUntil = Date.now() + 5 * 60 * 1000;
+      if (tab === 'discussions') {
+        discussions = await resolveWithTimeout(
+          fetchDiscussionsResults(rawQuery, dataSaver ? 10 : 18, effectiveLang, page, timeSort),
+          3200,
+          []
+        );
+        results = discussions;
+      } else if (tab === 'images') {
+        const [imgData, relVideos] = await Promise.all([
+          resolveWithTimeout(
+            fetchBingImagesAndPages(rawQuery, dataSaver ? 14 : 28, effectiveLang, safeSearchOff),
+            2900,
+            { images: [], pages: [] }
+          ),
+          dataSaver
+            ? Promise.resolve([])
+            : resolveWithTimeout(fetchBingVideos(rawQuery, false, 6, effectiveLang, safeSearchOff, timeSort), 2400, []),
+        ]);
+        images = imgData.images;
+        results = imgData.pages;
+        videos = relVideos;
+      } else if (tab === 'videos' || tab === 'shorts') {
+        const [vidData, relImgs] = await Promise.all([
+          resolveWithTimeout(
+            fetchBingVideos(rawQuery, tab === 'shorts', dataSaver ? 10 : 20, effectiveLang, safeSearchOff, timeSort),
+            2900,
+            []
+          ),
+          dataSaver
+            ? Promise.resolve({ images: [], pages: [] })
+            : resolveWithTimeout(fetchBingImagesAndPages(rawQuery, 12, effectiveLang, safeSearchOff), 2400, { images: [], pages: [] }),
+        ]);
+        videos = vidData;
+        images = relImgs.images;
+        results = relImgs.pages.slice(0, 12);
+      } else if (tab === 'news') {
+        const [bingNews, googleNews, relImgs, relVids] = await Promise.all([
+          resolveWithTimeout(fetchBingNewsRss(rawQuery, dataSaver ? 12 : 16, effectiveLang), 2600, []),
+          resolveWithTimeout(fetchGoogleNewsRss(rawQuery, dataSaver ? 10 : 14, effectiveLang, safeSearchOff), 2600, []),
+          dataSaver || page > 1
+            ? Promise.resolve({ images: [], pages: [] })
+            : resolveWithTimeout(fetchBingImagesAndPages(rawQuery, 10, effectiveLang, safeSearchOff), 2200, { images: [], pages: [] }),
+          dataSaver || page > 1
+            ? Promise.resolve([])
+            : resolveWithTimeout(fetchBingVideos(rawQuery, false, 8, effectiveLang, safeSearchOff, timeSort), 2200, []),
+        ]);
+        images = relImgs.images;
+        videos = relVids;
+        const seen = new Set<string>();
+        for (const item of [...googleNews, ...bingNews]) {
+          if (!seen.has(item.url)) {
+            seen.add(item.url);
+            results.push(item);
           }
-          console.warn(`[web-serp-ai] status=${info.status} ${info.message}`);
+        }
+      } else if (tab === 'books') {
+        results = await resolveWithTimeout(fetchOpenLibraryBooks(rawQuery, dataSaver ? 10 : 16), 2900, []);
+      } else if (tab === 'finance') {
+        const financeQuery =
+          effectiveLang === 'en'
+            ? `${rawQuery} stock price finance market news`
+            : `${rawQuery} سعر سهم مال أخبار مالية`;
+        const [bingNews, bingWeb, imgPages] = await Promise.all([
+          resolveWithTimeout(fetchBingNewsRss(financeQuery, 10, effectiveLang), 2600, []),
+          resolveWithTimeout(fetchBingWebResults(financeQuery, 12, effectiveLang, safeSearchOff, timeSort, page), 2600, []),
+          dataSaver || page > 1
+            ? Promise.resolve({ images: [], pages: [] })
+            : resolveWithTimeout(fetchBingImagesAndPages(financeQuery, 8, effectiveLang, safeSearchOff), 2300, { images: [], pages: [] }),
+        ]);
+        images = imgPages.images;
+        const seen = new Set<string>();
+        for (const item of [...bingNews, ...bingWeb, ...imgPages.pages]) {
+          if (!seen.has(item.url)) {
+            seen.add(item.url);
+            results.push(item);
+          }
+        }
+      } else {
+        // 'all', 'ai', 'web' — engine-specific OR 'all' ("بحث شامل") merging Google + Bing + Brave (+ DDG/Wiki/News)
+        const includeNews = page === 1 && (tab === 'all' || tab === 'ai' || timeSort !== 'all') && engine !== 'wikipedia';
+        const wantGoogle = engine === 'all' || engine === 'google';
+        const wantBing = engine === 'all' || engine === 'bing';
+        const wantBrave = engine === 'all' || engine === 'brave';
+        const wantDdg = engine === 'all' || engine === 'duckduckgo';
+        const wantWiki = engine === 'all' || engine === 'wikipedia';
+        const wantYandex = engine === 'yandex';
+
+        const [
+          directSite,
+          googleOrganic,
+          bingOrganic,
+          ddgOrganic,
+          braveOrganic,
+          wikiResults,
+          yandexOrganic,
+          wikiDdg,
+          bingImgPages,
+          bingNews,
+          googleNews,
+          bingVideos,
+          discussionsBatch,
+          groundingResult,
+        ] = await Promise.all([
+          page === 1 && engine !== 'wikipedia'
+            ? resolveWithTimeout(fetchDirectSiteMatch(rawQuery, effectiveLang), 1600, null)
+            : Promise.resolve(null),
+          wantGoogle
+            ? resolveWithTimeout(
+                fetchGoogleWebResults(rawQuery, engine === 'google' ? 18 : 12, effectiveLang, safeSearchOff, timeSort, page),
+                2400,
+                []
+              )
+            : Promise.resolve([]),
+          wantBing || engine === 'google' || engine === 'brave' || engine === 'duckduckgo' || engine === 'yandex'
+            ? resolveWithTimeout(
+                fetchBingWebResults(rawQuery, wantBing ? (dataSaver ? 12 : 18) : 8, effectiveLang, safeSearchOff, timeSort, page),
+                2700,
+                []
+              )
+            : Promise.resolve([]),
+          wantDdg
+            ? resolveWithTimeout(
+                fetchDuckDuckGoWebResults(
+                  page > 1 ? `${rawQuery} ${effectiveLang === 'en' ? 'guide review news' : 'شرح مقالات أخبار'}` : rawQuery,
+                  engine === 'duckduckgo' ? 18 : 12,
+                  effectiveLang,
+                  safeSearchOff,
+                  timeSort
+                ),
+                2400,
+                []
+              )
+            : Promise.resolve([]),
+          wantBrave
+            ? resolveWithTimeout(
+                fetchBraveWebResults(rawQuery, engine === 'brave' ? 18 : 12, effectiveLang, safeSearchOff, timeSort, page),
+                2400,
+                []
+              )
+            : Promise.resolve([]),
+          wantWiki
+            ? resolveWithTimeout(fetchWikipediaWebResults(rawQuery, engine === 'wikipedia' ? 20 : 6, effectiveLang), 2300, [])
+            : Promise.resolve([]),
+          wantYandex
+            ? resolveWithTimeout(fetchYandexWebResults(rawQuery, 18, effectiveLang, page), 2400, [])
+            : Promise.resolve([]),
+          page === 1 && wantWiki ? resolveWithTimeout(fetchLiveWebSources(rawQuery), 2000, []) : Promise.resolve([]),
+          dataSaver || tab === 'web' || page > 1 || engine === 'wikipedia'
+            ? Promise.resolve({ images: [], pages: [] })
+            : resolveWithTimeout(
+                fetchBingImagesAndPages(rawQuery, 14, effectiveLang, safeSearchOff),
+                2300,
+                { images: [], pages: [] }
+              ),
+          includeNews
+            ? resolveWithTimeout(fetchBingNewsRss(rawQuery, timeSort !== 'all' ? 10 : 6, effectiveLang), 2200, [])
+            : Promise.resolve([]),
+          includeNews
+            ? resolveWithTimeout(fetchGoogleNewsRss(rawQuery, 10, effectiveLang, safeSearchOff), 2200, [])
+            : Promise.resolve([]),
+          !dataSaver && page === 1 && engine !== 'wikipedia'
+            ? resolveWithTimeout(fetchBingVideos(rawQuery, false, 10, effectiveLang, safeSearchOff, timeSort), 2200, [])
+            : Promise.resolve([]),
+          !dataSaver && tab === 'all' && page === 1 && engine !== 'wikipedia'
+            ? resolveWithTimeout(fetchDiscussionsResults(rawQuery, 6, effectiveLang, 1, timeSort), 2200, [])
+            : Promise.resolve([]),
+          page === 1 && !skipAi && wantGoogle && Boolean(process.env.GEMINI_API_KEY) && Date.now() > geminiCooldownUntil
+            ? resolveWithTimeout(fetchGeminiGroundingResults(rawQuery, effectiveLang, timeSort), 2800, {
+                sources: [],
+                webSearchQueries: [],
+              })
+            : Promise.resolve({ sources: [], webSearchQueries: [] }),
+        ]);
+
+        images = bingImgPages.images.slice(0, dataSaver ? 6 : 14);
+        videos = bingVideos.slice(0, dataSaver ? 5 : 8);
+        discussions = discussionsBatch.map(compactSerpItem);
+        webSearchQueries = groundingResult.webSearchQueries || [];
+
+        const seen = new Set<string>();
+        const normalizeDedupeUrl = (rawU: string): string => {
+          try {
+            const parsed = new URL(rawU);
+            const cleanHost = parsed.hostname.toLowerCase().replace(/^www\./, '');
+            const cleanPath = parsed.pathname.replace(/\/+$/, '');
+            return `${cleanHost}${cleanPath}${parsed.search}`;
+          } catch {
+            return (rawU || '').replace(/\/+$/, '').toLowerCase();
+          }
+        };
+        const pushUnique = (item: SerpWebItem) => {
+          const normUrl = normalizeDedupeUrl(item.url);
+          if (!normUrl || seen.has(normUrl)) return;
+          seen.add(normUrl);
+          results.push(item);
+        };
+
+        if (timeSort !== 'all' && engine !== 'wikipedia') {
+          for (const gn of googleNews) pushUnique(gn);
+          for (const bn of bingNews) pushUnique(bn);
+        }
+        if (directSite && timeSort === 'all' && engine !== 'wikipedia') pushUnique(directSite);
+
+        if (engine === 'google') {
+          for (const g of googleOrganic) pushUnique(g);
+          for (const gs of groundingResult.sources) pushUnique(gs);
+          for (const gn of googleNews) pushUnique(gn);
+          // Honest backup if Google blocked server IP
+          if (results.length < 6) {
+            for (const b of bingOrganic) pushUnique(b);
+            for (const br of braveOrganic) pushUnique(br);
+          }
+        } else if (engine === 'bing') {
+          for (const b of bingOrganic) pushUnique(b);
+          for (const pageItem of bingImgPages.pages) pushUnique({ ...pageItem, engine: 'bing', engineLabel: 'Bing' });
+        } else if (engine === 'brave') {
+          for (const br of braveOrganic) pushUnique(br);
+          if (results.length < 5) {
+            for (const b of bingOrganic) pushUnique(b);
+          }
+        } else if (engine === 'duckduckgo') {
+          for (const d of ddgOrganic) pushUnique(d);
+          if (results.length < 5) {
+            for (const b of bingOrganic) pushUnique(b);
+          }
+        } else if (engine === 'wikipedia') {
+          for (const w of wikiResults) pushUnique(w);
+          for (const src of wikiDdg) {
+            if (src.domain.includes('wikipedia')) {
+              pushUnique({
+                title: src.title,
+                url: src.url,
+                domain: src.domain,
+                siteName: effectiveLang === 'en' ? 'Wikipedia' : 'ويكيبيديا',
+                snippet: src.snippet,
+                source: 'wiki',
+                engine: 'wikipedia',
+                engineLabel: effectiveLang === 'en' ? 'Wikipedia' : 'ويكيبيديا',
+              });
+            }
+          }
+        } else if (engine === 'yandex') {
+          for (const y of yandexOrganic) pushUnique(y);
+          if (results.length < 5) {
+            for (const b of bingOrganic) pushUnique(b);
+          }
+        } else {
+          // 'all' ("بحث شامل"): interleave Google + Bing + Brave first, then DDG, Wiki & News without duplicates
+          const googlePool = [...googleOrganic, ...groundingResult.sources, ...(timeSort === 'all' ? googleNews.slice(0, 3) : [])];
+          const bingPool = bingOrganic;
+          const bravePool = braveOrganic;
+          const maxLen = Math.max(googlePool.length, bingPool.length, bravePool.length);
+          for (let i = 0; i < maxLen; i++) {
+            if (i < googlePool.length) pushUnique(googlePool[i]);
+            if (i < bingPool.length) pushUnique(bingPool[i]);
+            if (i < bravePool.length) pushUnique(bravePool[i]);
+          }
+          for (const ddgItem of ddgOrganic) pushUnique(ddgItem);
+          for (const w of wikiResults) pushUnique(w);
+        }
+
+        if (directSite && timeSort !== 'all' && engine !== 'wikipedia') pushUnique(directSite);
+        if (engine === 'all') {
+          for (const pageItem of bingImgPages.pages) pushUnique({ ...pageItem, engine: 'bing', engineLabel: 'Bing' });
+          for (const src of wikiDdg) {
+            const isWiki = src.domain.includes('wikipedia');
+            pushUnique({
+              title: src.title,
+              url: src.url,
+              domain: src.domain,
+              siteName: isWiki
+                ? effectiveLang === 'en'
+                  ? 'Wikipedia'
+                  : 'ويكيبيديا'
+                : src.domain,
+              snippet: src.snippet,
+              source: isWiki ? 'wiki' : 'web',
+              engine: isWiki ? 'wikipedia' : undefined,
+              engineLabel: isWiki ? (effectiveLang === 'en' ? 'Wikipedia' : 'ويكيبيديا') : undefined,
+            });
+          }
+          if (timeSort === 'all') {
+            for (const newsItem of bingNews) pushUnique(newsItem);
+          }
+        }
+        // Keep ALL unique results up to 32 per page
+        results = results.slice(0, dataSaver ? 16 : 32);
+      }
+
+      // Cross-enrich thumbnails & video markers from Bing Images/Videos results before OG head probing
+      const thumbByUrl = new Map<string, string>();
+      const thumbByDomain = new Map<string, string>();
+      for (const im of images) {
+        const usable = isUsableThumbUrl(im.thumbUrl || im.imageUrl);
+        if (!usable) continue;
+        if (im.sourceUrl && !thumbByUrl.has(im.sourceUrl)) thumbByUrl.set(im.sourceUrl, usable);
+        if (im.domain && !thumbByDomain.has(im.domain)) thumbByDomain.set(im.domain, usable);
+      }
+      const videoByUrl = new Map<string, SerpVideoItem>();
+      for (const v of videos) {
+        if (v.url && !videoByUrl.has(v.url)) videoByUrl.set(v.url, v);
+      }
+      for (const r of results) {
+        const matchedVid = videoByUrl.get(r.url);
+        if (matchedVid) {
+          r.isVideo = true;
+          r.videoUrl = matchedVid.url;
+          if (matchedVid.duration) r.videoDuration = matchedVid.duration;
+          if (!r.thumbnail && matchedVid.thumbnail) r.thumbnail = matchedVid.thumbnail;
+          if (!r.timestamp && matchedVid.timestamp) {
+            r.timestamp = matchedVid.timestamp;
+            r.publishedDate = matchedVid.publishedDate;
+            r.date = formatPublishedDisplay(matchedVid.timestamp, effectiveLang, r.date);
+          }
+        }
+        if (!r.thumbnail) {
+          r.thumbnail = thumbByUrl.get(r.url) || thumbByDomain.get(r.domain);
         }
       }
-      if (!aiOverview) {
-        aiOverview = buildFastOverview();
-      }
-    } else if (dataSaver && (tab === 'all' || tab === 'ai')) {
-      aiOverview = buildFastOverview();
-    }
 
-    const payload = {
-      query: rawQuery,
-      tab,
-      results,
-      images,
-      videos,
-      relatedSearches,
-      aiOverview,
-      directGatewayUrl,
-      timestamp,
-      lang: effectiveLang,
-      dir,
-      timeSort,
-    };
-    serpResponseCache.set(serpCacheKey, payload, timeSort !== 'all' ? 60_000 : 120_000);
+      // Fast parallel OpenGraph og:image & published_time enrichment for top results
+      if (!dataSaver && results.length > 0) {
+        await enrichResultsWithOgAndDates(results, effectiveLang, 8);
+      }
+
+      // Chronological sorting (Latest First) whenever timeSort !== 'all' or news tab
+      if (timeSort !== 'all' || tab === 'news') {
+        results.sort((a, b) => {
+          const tsA = parseRecencyScore(a.date, a.snippet, a.timestamp);
+          const tsB = parseRecencyScore(b.date, b.snippet, b.timestamp);
+          if (tsB !== tsA) return tsB - tsA;
+          return 0;
+        });
+        if (videos.length > 1) {
+          videos.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        }
+      }
+
+      results = results.map(compactSerpItem);
+      const relatedSearches = (await relatedPromise).slice(0, dataSaver ? 6 : 10);
+
+      // Build Brave-style Answer with AI citations from top diverse retrieved sources
+      const aiCitations = results.slice(0, 8).map((r) => ({
+        title: r.title,
+        url: r.url,
+        domain: r.siteName || r.domain,
+      }));
+
+      let aiOverview = '';
+      if (page === 1 && (tab === 'all' || tab === 'ai') && results.length > 0) {
+        const wikiLead = results.find((r) => r.source === 'wiki' && r.snippet.length > 35);
+        const lead = wikiLead || results[0];
+        const lines: string[] = [];
+        lines.push(`**${rawQuery}**: ${lead.snippet || lead.title}`);
+        lines.push('');
+        lines.push(
+          effectiveLang === 'en'
+            ? '### Key Highlights & Direct Sources'
+            : '### أبرز المعلومات والمصادر المباشرة'
+        );
+        for (const [idx, r] of results.slice(0, tab === 'ai' ? 6 : 4).entries()) {
+          const cleanSnippet = r.snippet && r.snippet.length > 15 ? ` — ${r.snippet.slice(0, 140)}` : '';
+          lines.push(`- [${idx + 1}] **${r.title}** (${r.siteName || r.domain})${cleanSnippet}`);
+        }
+        aiOverview = lines.join('\n');
+      }
+
+      const aiStreamAvailable =
+        page === 1 &&
+        !skipAi &&
+        (tab === 'all' || tab === 'ai') &&
+        results.length > 0 &&
+        Boolean(process.env.GEMINI_API_KEY) &&
+        Date.now() > geminiCooldownUntil;
+
+      const hasMore =
+        page < 5 &&
+        (tab === 'all' || tab === 'web' || tab === 'discussions' || tab === 'finance' || tab === 'news') &&
+        results.length >= (tab === 'discussions' ? 4 : 6);
+
+      const payload = {
+        query: rawQuery,
+        engine,
+        tab,
+        results,
+        images,
+        videos,
+        discussions,
+        relatedSearches,
+        aiOverview,
+        aiCitations,
+        webSearchQueries,
+        directGatewayUrl,
+        timestamp,
+        lang: effectiveLang,
+        dir,
+        timeSort,
+        aiStreamAvailable,
+        page,
+        hasMore,
+        totalFound: results.length,
+      };
+      serpResponseCache.set(serpCacheKey, payload, timeSort !== 'all' ? 60_000 : 180_000);
+      return payload;
+    })();
+    inFlightSerpRequests.set(serpCacheKey, workPromise);
+    workPromise.finally(() => inFlightSerpRequests.delete(serpCacheKey));
+  }
+
+  try {
+    const payload = await workPromise;
     res.setHeader('X-Cache', 'MISS');
     res.setHeader('Cache-Control', timeSort !== 'all' ? 'public, max-age=60' : 'public, max-age=180');
     res.json(payload);
@@ -8498,6 +9985,81 @@ app.get('/api/web-serp', async (req, res) => {
     const info = getCleanErrorInfo(error);
     console.warn(`[api/web-serp] status=${info.status} ${info.message}`);
     res.status(info.status).json({ error: info.message || 'تعذر جلب نتائج الويب المباشرة' });
+  }
+});
+
+// Streaming SSE AI Overview endpoint (non-blocking follow-up to /api/web-serp using fast gemini-helium)
+app.post('/api/web-serp/ai-stream', async (req, res) => {
+  const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  const rawLang = req.body?.lang === 'en' ? 'en' : 'ar';
+  const rawSnippets: Array<{ title?: string; domain?: string; snippet?: string }> = Array.isArray(req.body?.sources)
+    ? req.body.sources.slice(0, 6)
+    : [];
+
+  if (!rawQuery) {
+    return res.status(400).json({ error: 'Missing query' });
+  }
+
+  const ai = Date.now() > geminiCooldownUntil ? getGeminiClient() : null;
+  if (!ai) {
+    return res.status(503).json({ error: 'AI stream temporarily unavailable' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
+  const sendEvent = (data: Record<string, unknown>) => {
+    if (clientClosed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const snippetsText = rawSnippets
+      .map((r, i) => `[${i + 1}] ${String(r.title || '').slice(0, 90)} (${String(r.domain || '')}): ${String(r.snippet || '').slice(0, 150)}`)
+      .join('\n');
+
+    const promptText =
+      rawLang === 'en'
+        ? `Search query: "${rawQuery}"\n\nLive web results:\n${snippetsText || 'No snippets.'}\n\nWrite a crisp, concise English summary followed by 3–4 short bullet points. Do not fabricate URLs.`
+        : `عبارة البحث: "${rawQuery}"\n\nالنتائج الحقيقية المجلوبة:\n${snippetsText || 'لا توجد مقتطفات.'}\n\nاكتب فقرة تعريفية مركزة تليها 3–4 نقاط مختصرة واضحة دون اختلاق روابط.`;
+
+    const stream = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: promptText,
+      system_instruction:
+        rawLang === 'en'
+          ? 'You are the AI Overview engine inside Alaghalab Browser. Be fast, crisp, and factual.'
+          : 'أنت محرك النبذة الذكية (AI Overview) في متصفح Alaghalab. اكتب بإيجاز ووضوح باللغة العربية.',
+      generation_config: {
+        thinking_level: 'minimal',
+      },
+      stream: true,
+      store: false,
+    });
+
+    for await (const event of stream) {
+      if (clientClosed) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        sendEvent({ delta: event.delta.text });
+      }
+    }
+    sendEvent({ done: true });
+  } catch (err: any) {
+    const info = getCleanErrorInfo(err);
+    if (info.status === 429) {
+      geminiCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+    console.warn(`[web-serp-ai-stream] status=${info.status} ${info.message}`);
+    sendEvent({ error: info.message || 'stream-error', done: true });
+  } finally {
+    if (!res.writableEnded) res.end();
   }
 });
 
@@ -8570,10 +10132,10 @@ ${contextBlock}
   }
 });
 
-// Chat endpoint (uses live multi-source web retrieval when search mode is active)
+// Chat endpoint (Leo AI — supports active page context, style preference, and live web search grounding)
 app.post('/api/ai/chat', async (req, res) => {
   try {
-    const { prompt, mode, useWebSearch } = req.body;
+    const { prompt, mode, useWebSearch, pageContext, leoStyle } = req.body;
     if (!prompt) {
       return res.status(400).json({ error: 'الرجاء إدخال نص السؤال أو الطلب' });
     }
@@ -8585,24 +10147,37 @@ app.post('/api/ai/chat', async (req, res) => {
       });
     }
 
-    let systemInstruction = `أنت مساعد الذكاء الاصطناعي المدمج في متصفح Alaghalab_mazanweep الحديث.
-تتميز بالخبرة في مجالات هندسة متصفحات الويب، معمارية العمليات المتعددة (Multi-Process Architecture)، عزل المواقع (Site Isolation)، الأمن السيبراني، حوكمة الخصوصية، أداء المتصفحات، وتسريع الرسوميات (WebGPU/WebAssembly).
-تتحدث باللغة العربية بأسلوب راقٍ، دقيق، ومهني، وتقدم شروحات مختصرة ومباشرة مع أمثلة تقنية عند الطلب.`;
+    const styleInstruction =
+      leoStyle === 'concise'
+        ? 'قدّم إجابة مختصرة جداً ومباشرة في سطور قليلة.'
+        : leoStyle === 'detailed'
+        ? 'قدّم إجابة مفصّلة وشاملة مع عناوين ونقاط منظمة.'
+        : 'قدّم إجابة متوازنة وواضحة ومفيدة.';
+
+    let systemInstruction = `أنت المساعد الذكي المدمج **Leo AI** داخل متصفح WebNova Browser.
+تساعد المستخدم في فهم الصفحات المفتوحة، التلخيص، الترجمة، إعادة الصياغة، والبحث المباشر في الويب باللغة العربية الواضحة. ${styleInstruction}`;
 
     const shouldSearch = Boolean(useWebSearch) || mode === 'search';
     let sources: LiveSearchItem[] = [];
     let finalInput = String(prompt);
 
+    if (pageContext && typeof pageContext === 'object' && (pageContext.title || pageContext.url || pageContext.body)) {
+      const ctxTitle = String(pageContext.title || '').slice(0, 140);
+      const ctxUrl = String(pageContext.url || '').slice(0, 260);
+      const ctxBody = String(pageContext.body || '').slice(0, 3500);
+      finalInput = `معلومات الصفحة المفتوحة حالياً في المتصفح:\nالعنوان: ${ctxTitle}\nالرابط: ${ctxUrl}\nالمحتوى المتاح: ${ctxBody || '(غير متاح بالكامل)'}\n\nطلب المستخدم: ${prompt}`;
+    }
+
     if (mode === 'translate') {
-      systemInstruction = `أنت مترجم فوري احترافي مدمج في متصفح Alaghalab. مهمتك الترجمة الدقيقة والفورية بين العربية والإنجليزية، مع الحفاظ على المعنى التقني والسياقي وتنسيق النص.`;
+      systemInstruction = `أنت مترجم فوري ومُعيد صياغة احترافي (Leo AI) مدمج في متصفح WebNova Browser. ترجم بدقة بين العربية والإنجليزية أو أعد الصياغة بأسلوب واضح وسلس. ${styleInstruction}`;
     } else if (mode === 'summarize') {
-      systemInstruction = `أنت محلل ومُلخص ذكي لمقالات وصفحات الويب في متصفح Alaghalab. قدم تلخيصاً مركّزاً في نقاط رئيسية واضحة ومباشرة تسلط الضوء على الأفكار الجوهرية والنتائج.`;
+      systemInstruction = `أنت محلل ومُلخص ذكي (Leo AI) مدمج في متصفح WebNova Browser. قدّم ملخصاً مركّزاً في نقاط رئيسية واضحة تبرز أهم الأفكار. ${styleInstruction}`;
     } else if (shouldSearch) {
-      systemInstruction = `أنت مساعد بحث ويب ذكي مدمج في متصفح Alaghalab. اعتمد على نتائج الويب المرفقة لتقديم إجابة عربية دقيقة وموثقة دون اختلاق روابط.`;
+      systemInstruction = `أنت مساعد البحث الذكي (Leo AI) مدمج في متصفح WebNova Browser. اعتمد على نتائج الويب المرفقة لتقديم إجابة دقيقة وموثقة دون اختلاق روابط. ${styleInstruction}`;
       sources = await fetchLiveWebSources(String(prompt).trim());
       if (sources.length > 0) {
         const snippets = sources
-          .slice(0, 6)
+          .slice(0, 8)
           .map((s, i) => `[${i + 1}] ${s.title} (${s.url}): ${s.snippet}`)
           .join('\n');
         finalInput = `سؤال المستخدم: ${prompt}\n\nنتائج الويب المجلوبة الآن:\n${snippets}\n\nأجب باللغة العربية باختصار ووضوح بالاستناد إلى هذه النتائج.`;

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Search,
   Globe,
-  ExternalLink,
   Loader2,
   Sparkles,
   Clock,
@@ -45,6 +44,7 @@ import {
   ListFilter,
   Eye,
   RotateCw,
+  MessageSquare,
 } from 'lucide-react';
 import {
   WebSearchResult,
@@ -55,18 +55,42 @@ import {
   SerpVideoResult,
   WebSerpResponse,
   TimeSortFilter,
+  SearchEngineId,
+  SingleSearchEngineId,
 } from '../types/browser';
 import { classifySiteUrl } from '../utils/siteClassifier';
 import { apiUrl } from '../utils/apiBase';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
 import { useAuth } from './AuthProvider';
+import { ImeSafeInput } from './ImeSafeInput';
 import {
   isProbablyUrl,
   normalizeExternalUrl,
+  extractYouTubeVideoId,
   readSafeSearchOff,
   writeSafeSearchOff,
   SETTINGS_CHANGED_EVENT,
 } from '../utils/urlHelpers';
+import {
+  buildSerpCacheKey,
+  getCachedSerp,
+  setCachedSerp,
+  getCachedSuggestions,
+  setCachedSuggestions,
+} from '../utils/searchCache';
+import {
+  fetchHybridPageHtml,
+  getCachedHybridHtml,
+  prefetchHybridPageHtml,
+} from '../utils/hybridHtmlRenderer';
+import {
+  GOGGLES_CATALOG,
+  GoggleId,
+  applyGoggleToResults,
+  resolveBangQuery,
+  readBrowserPrefs,
+  BRAVE_PREFS_CHANGED_EVENT,
+} from '../utils/braveSettings';
 
 interface WebSearchViewProps {
   initialQuery?: string;
@@ -101,6 +125,7 @@ const SERP_TABS_LABELS: Record<'ar' | 'en', Array<{ id: SerpTab; label: string }
   ar: [
     { id: 'ai', label: 'وضع AI' },
     { id: 'all', label: 'الكل' },
+    { id: 'discussions', label: 'المناقشات' },
     { id: 'images', label: 'صور' },
     { id: 'videos', label: 'فيديوهات' },
     { id: 'news', label: 'أخبار' },
@@ -112,6 +137,7 @@ const SERP_TABS_LABELS: Record<'ar' | 'en', Array<{ id: SerpTab; label: string }
   en: [
     { id: 'ai', label: 'AI Mode' },
     { id: 'all', label: 'All' },
+    { id: 'discussions', label: 'Discussions' },
     { id: 'images', label: 'Images' },
     { id: 'videos', label: 'Videos' },
     { id: 'news', label: 'News' },
@@ -122,79 +148,214 @@ const SERP_TABS_LABELS: Record<'ar' | 'en', Array<{ id: SerpTab; label: string }
   ],
 };
 
+interface InAppReaderPayload {
+  title: string;
+  description: string;
+  text: string;
+  images: string[];
+  links: Array<{ title: string; url: string }>;
+  dir: 'rtl' | 'ltr';
+}
+
+interface InAppViewerState {
+  url: string;
+  title: string;
+  domain: string;
+  mode: 'youtube' | 'direct' | 'hybrid' | 'reader';
+  reloadKey: number;
+  hybridHtml?: string;
+  readerData?: InAppReaderPayload;
+  loading: boolean;
+  directLoadedCleanly?: boolean;
+}
+
+const UNIFIED_ENGINE_TABS: Array<{
+  id: SearchEngineId;
+  labelAr: string;
+  labelEn: string;
+}> = [
+  { id: 'all', labelAr: 'بحث شامل (الكل)', labelEn: 'All Engines' },
+  { id: 'google', labelAr: 'Google', labelEn: 'Google' },
+  { id: 'bing', labelAr: 'Bing', labelEn: 'Bing' },
+  { id: 'brave', labelAr: 'Brave', labelEn: 'Brave' },
+  { id: 'duckduckgo', labelAr: 'DuckDuckGo', labelEn: 'DuckDuckGo' },
+  { id: 'wikipedia', labelAr: 'ويكيبيديا', labelEn: 'Wikipedia' },
+  { id: 'yandex', labelAr: 'Yandex', labelEn: 'Yandex' },
+];
+
+const KNOWN_FRAME_BLOCKED_HOSTS = [
+  'google.',
+  'youtube.com',
+  'youtu.be',
+  'wikipedia.org',
+  'wikimedia.org',
+  'github.com',
+  'reddit.com',
+  'x.com',
+  'twitter.com',
+  'facebook.com',
+  'instagram.com',
+  'linkedin.com',
+  'medium.com',
+  'quora.com',
+  'stackoverflow.com',
+  'bbc.com',
+  'bbc.co.uk',
+  'cnn.com',
+  'nytimes.com',
+  'forbes.com',
+  'bing.com',
+  'duckduckgo.com',
+  'brave.com',
+  'yandex.',
+  'news.google.com',
+  'aljazeera.net',
+  'alarabiya.net',
+];
+
+function isLikelyFrameBlockedHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return KNOWN_FRAME_BLOCKED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`) || host.includes(h));
+  } catch {
+    return false;
+  }
+}
+
+function getHostnameClean(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+function getEngineDisplayLabel(engine: SingleSearchEngineId | undefined, lang: 'ar' | 'en'): string {
+  switch (engine) {
+    case 'google':
+      return 'Google';
+    case 'bing':
+      return 'Bing';
+    case 'brave':
+      return 'Brave';
+    case 'duckduckgo':
+      return 'DuckDuckGo';
+    case 'wikipedia':
+      return lang === 'en' ? 'Wikipedia' : 'ويكيبيديا';
+    case 'yandex':
+      return 'Yandex';
+    default:
+      return 'Web';
+  }
+}
+
+const EngineMonogramIcon: React.FC<{ engine: SearchEngineId; className?: string }> = ({
+  engine,
+  className = 'w-3.5 h-3.5',
+}) => {
+  switch (engine) {
+    case 'google':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <path
+            fill="#4285F4"
+            d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+          />
+          <path
+            fill="#34A853"
+            d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+          />
+          <path
+            fill="#FBBC05"
+            d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+          />
+          <path
+            fill="#EA4335"
+            d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+          />
+        </svg>
+      );
+    case 'bing':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <path fill="#008373" d="M5 3v16.5l4.2 2.5L19 16.4v-4.2l-6.4-2.3 2 5.1-5.4 3.1V5.2L5 3z" />
+        </svg>
+      );
+    case 'brave':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <path
+            fill="#FB542B"
+            d="M12 2L4.5 5.2l1.2 9.4L12 22l6.3-7.4 1.2-9.4L12 2zm0 4.5l3.2 2.1-.9 4.5-2.3 2.4-2.3-2.4-.9-4.5L12 6.5z"
+          />
+        </svg>
+      );
+    case 'duckduckgo':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="#DE5833" />
+          <path
+            fill="#FFF"
+            d="M9.5 9.2c0-1.6 1.2-2.7 2.8-2.7 1.7 0 2.9 1.2 2.9 2.9 0 1.4-.9 2.4-2 2.9l2.9 1.1c.5.2.6.9 0 1.2l-2.7 1.2c-.6.3-1.4.2-1.8-.3-.8-.9-2.1-2.5-2.1-6.3z"
+          />
+        </svg>
+      );
+    case 'wikipedia':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="#6366F1" opacity="0.16" />
+          <text
+            x="12"
+            y="16.5"
+            textAnchor="middle"
+            fontSize="13"
+            fontWeight="700"
+            fontFamily="Georgia, serif"
+            fill="currentColor"
+          >
+            W
+          </text>
+        </svg>
+      );
+    case 'yandex':
+      return (
+        <svg viewBox="0 0 24 24" className={`${className} shrink-0`} aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="#FC3F1D" />
+          <path
+            fill="#FFF"
+            d="M13.3 18h-2v-5.2L7.7 6h2.2l2.5 4.9L14.7 6h2l-3.4 6.6V18z"
+          />
+        </svg>
+      );
+    default:
+      return <Sparkles className={`${className} text-sky-500 shrink-0`} />;
+  }
+};
+
 function getDirectEngines(
   lang: 'ar' | 'en',
   safeSearchOff: boolean,
-  timeSort: TimeSortFilter = 'all'
+  _timeSort: TimeSortFilter = 'all'
 ) {
-  const mkt = lang === 'en' ? 'en-US' : 'ar-SA';
   const wikiHost = lang === 'en' ? 'en.wikipedia.org' : 'ar.wikipedia.org';
-  const googleTime =
-    timeSort === 'latest'
-      ? '&tbs=sbd:1'
-      : timeSort === 'day'
-      ? '&tbs=qdr:d'
-      : timeSort === 'week'
-      ? '&tbs=qdr:w'
-      : timeSort === 'month'
-      ? '&tbs=qdr:m'
-      : timeSort === 'year'
-      ? '&tbs=qdr:y'
-      : '';
-  const bingTime =
-    timeSort === 'latest' || timeSort === 'day'
-      ? '&qft=+filterui:age-1d'
-      : timeSort === 'week'
-      ? '&qft=+filterui:age-1w'
-      : timeSort === 'month'
-      ? '&qft=+filterui:age-1m'
-      : timeSort === 'year'
-      ? '&qft=+filterui:age-1y'
-      : '';
-  const ddgTime =
-    timeSort === 'latest' || timeSort === 'day'
-      ? '&df=d'
-      : timeSort === 'week'
-      ? '&df=w'
-      : timeSort === 'month'
-      ? '&df=m'
-      : timeSort === 'year'
-      ? '&df=y'
-      : '';
-  const yandexTime = timeSort !== 'all' ? '&sort=date' : '';
-  const braveTime =
-    timeSort === 'latest' || timeSort === 'day'
-      ? '&tf=pd'
-      : timeSort === 'week'
-      ? '&tf=pw'
-      : timeSort === 'month'
-      ? '&tf=pm'
-      : timeSort === 'year'
-      ? '&tf=py'
-      : '';
   return [
     {
       id: 'bing',
-      label: lang === 'en' ? 'Bing Live' : 'Bing مباشر',
-      isOnion: false,
-      buildUrl: (q: string) => {
-        const hasAr = /[\u0600-\u06FF]/.test(q);
-        const bingMkt = lang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
-        const bingCc = lang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
-        const bingSetLang = lang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
-        return q
-          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}${bingTime}`
-          : `https://www.bing.com/?mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
-      },
-    },
-    {
-      id: 'yandex',
-      label: lang === 'en' ? 'Yandex Live' : 'Yandex مباشر',
+      label: lang === 'en' ? 'Bing' : 'Bing',
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://yandex.com/search/?text=${encodeURIComponent(q)}${safeSearchOff ? '&fyandex=0' : ''}${yandexTime}`
-          : `https://yandex.com${safeSearchOff ? '/?fyandex=0' : ''}`,
+          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}${safeSearchOff ? '&adlt=off' : ''}`
+          : 'https://www.bing.com',
+    },
+    {
+      id: 'yandex',
+      label: 'Yandex',
+      isOnion: false,
+      buildUrl: (q: string) =>
+        q
+          ? `https://yandex.com/search/?text=${encodeURIComponent(q)}${safeSearchOff ? '&fyandex=0' : ''}`
+          : 'https://yandex.com',
     },
     {
       id: 'wiki',
@@ -209,8 +370,8 @@ function getDirectEngines(
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}&safe=${safeSearchOff ? 'off' : 'active'}${googleTime}`
-          : `https://www.google.com/?hl=${lang}&safe=${safeSearchOff ? 'off' : 'active'}`,
+          ? `https://www.google.com/search?q=${encodeURIComponent(q)}${safeSearchOff ? '&safe=off' : ''}`
+          : 'https://www.google.com',
     },
     {
       id: 'ddg',
@@ -218,8 +379,8 @@ function getDirectEngines(
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}${safeSearchOff ? '&kp=-2' : ''}${ddgTime}`
-          : `https://duckduckgo.com${safeSearchOff ? '/?kp=-2' : ''}`,
+          ? `https://duckduckgo.com/?q=${encodeURIComponent(q)}${safeSearchOff ? '&kp=-2' : ''}`
+          : 'https://duckduckgo.com',
     },
     {
       id: 'brave',
@@ -227,7 +388,7 @@ function getDirectEngines(
       isOnion: false,
       buildUrl: (q: string) =>
         q
-          ? `https://search.brave.com/search?q=${encodeURIComponent(q)}${braveTime}`
+          ? `https://search.brave.com/search?q=${encodeURIComponent(q)}${safeSearchOff ? '&safesearch=off' : ''}`
           : 'https://search.brave.com',
     },
     {
@@ -344,7 +505,6 @@ const UI_TEXT = {
     copied: 'تم نسخ الرابط',
     copyLink: 'نسخ الرابط',
     summarizeAi: 'تلخيص بالذكاء الاصطناعي',
-    openExternal: 'فتح في متصفح خارجي',
     noImages: 'لا توجد صور مطابقة حالياً.',
     noVideos: 'لا توجد فيديوهات مطابقة حالياً.',
     aiModeTitle: 'وضع الذكاء الاصطناعي',
@@ -365,7 +525,6 @@ const UI_TEXT = {
     openFullGateway: 'افتح بوابة البحث الكاملة مباشرة داخل التطبيق',
     footerGatewayTitle: 'عرض صفحة محرك البحث الكاملة مباشرة داخل التطبيق:',
     openOriginalInApp: 'فتح الصفحة الأصلية داخل التطبيق',
-    externalShort: 'خارجي',
     unlockOn: 'عرض حر ✓',
     unlockOff: 'تصفح مقيد',
     unlockTooltip: 'تفعيل أو إيقاف الموافقة اليدوية على عرض المحتوى والوسائط المحظورة بدون قيود',
@@ -420,7 +579,6 @@ const UI_TEXT = {
     copied: 'Link copied',
     copyLink: 'Copy link',
     summarizeAi: 'Summarize with AI',
-    openExternal: 'Open in external browser',
     noImages: 'No matching images found right now.',
     noVideos: 'No matching videos found right now.',
     aiModeTitle: 'AI Mode',
@@ -441,7 +599,6 @@ const UI_TEXT = {
     openFullGateway: 'Open full search gateway inside the app',
     footerGatewayTitle: 'Open the full search engine page inside the app:',
     openOriginalInApp: 'Open original page inside app',
-    externalShort: 'External',
     unlockOn: 'Unlocked ✓',
     unlockOff: 'Filtered',
     unlockTooltip: 'Toggle manual approval to display blocked/restricted media and sites without restrictions',
@@ -556,7 +713,7 @@ function renderOverviewMarkdown(text: string, isLight: boolean, dir: 'rtl' | 'lt
   );
 }
 
-const FaviconImg: React.FC<{ domain: string; isLight: boolean }> = ({ domain, isLight }) => {
+const FaviconImg: React.FC<{ domain: string; isLight: boolean }> = React.memo(({ domain, isLight }) => {
   const [failed, setFailed] = useState(false);
   if (!domain || failed) {
     return (
@@ -578,13 +735,46 @@ const FaviconImg: React.FC<{ domain: string; isLight: boolean }> = ({ domain, is
       <img
         src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`}
         alt=""
+        width={16}
+        height={16}
         className="w-4 h-4 object-contain"
         loading="lazy"
+        decoding="async"
+        fetchPriority="low"
         onError={() => setFailed(true)}
       />
     </div>
   );
-};
+});
+
+const SearchLoadingSkeleton: React.FC<{
+  query: string;
+  loadingText: string;
+  isLightTheme: boolean;
+}> = React.memo(({ query, loadingText, isLightTheme }) => {
+  const barCls = isLightTheme ? 'bg-slate-200' : 'bg-slate-800';
+  const subBarCls = isLightTheme ? 'bg-slate-100' : 'bg-slate-800/60';
+  return (
+    <div className="px-4 py-6 space-y-5 animate-pulse">
+      <div className="flex items-center gap-2 text-xs font-medium text-[#4285F4]">
+        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+        <span className="truncate">
+          {loadingText} &ldquo;{query}&rdquo;...
+        </span>
+      </div>
+      {[1, 2, 3].map((i) => (
+        <div key={i} className="space-y-2">
+          <div className="flex items-center gap-2">
+            <div className={`w-7 h-7 rounded-full ${barCls}`} />
+            <div className={`h-3 w-36 rounded ${barCls}`} />
+          </div>
+          <div className={`h-4 w-3/4 rounded ${barCls}`} />
+          <div className={`h-3 w-full rounded ${subBarCls}`} />
+        </div>
+      ))}
+    </div>
+  );
+});
 
 function isRestrictedMediaUrl(url?: string): boolean {
   if (!url) return false;
@@ -606,7 +796,7 @@ const ProxyResilientImg: React.FC<{
   unlocked?: boolean;
   preferProxy?: boolean;
   isVideo?: boolean;
-}> = ({
+}> = React.memo(({
   primaryUrl,
   fallbackUrl,
   alt,
@@ -668,6 +858,7 @@ const ProxyResilientImg: React.FC<{
         alt={alt}
         loading="lazy"
         decoding="async"
+        fetchPriority="low"
         referrerPolicy="no-referrer"
         onLoad={() => setLoaded(true)}
         onError={() => {
@@ -678,7 +869,178 @@ const ProxyResilientImg: React.FC<{
       />
     </div>
   );
-};
+});
+
+function parseClientRecencyTs(dateStr?: string, snippet?: string, explicitTs?: number): number {
+  if (typeof explicitTs === 'number' && Number.isFinite(explicitTs) && explicitTs > 0) {
+    return explicitTs;
+  }
+  const now = Date.now();
+  const text = `${dateStr || ''} ${snippet || ''}`.toLowerCase();
+
+  if (/\b(?:الآن|just now)\b/i.test(text)) return now - 15_000;
+  const secM = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:ثانية|ثوان|ثواني)|(\d+)\s*(?:s|sec|secs|seconds?)\s*ago/);
+  if (secM) return now - Math.max(1, parseInt(secM[1] || secM[2], 10) || 1) * 1000;
+
+  const minM = text.match(/(?:قبل|منذ)\s*(\d+)\s*(?:دقيقة|دقائق)|(\d+)\s*(?:m|min|mins|minutes?)\s*ago/);
+  if (minM) return now - Math.max(1, parseInt(minM[1] || minM[2], 10) || 1) * 60_000;
+
+  const hrM = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:ساعة|ساعات|ساعتين)|(\d+)\s*(?:h|hr|hrs|hours?)\s*ago/);
+  if (hrM) {
+    const hrs = text.includes('ساعتين') ? 2 : parseInt(hrM[1] || hrM[2] || '1', 10) || 1;
+    return now - hrs * 3_600_000;
+  }
+
+  if (/(?:اليوم\s*-|today\s*-)/i.test(text)) return now - 6 * 3_600_000;
+
+  const dayM = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:يوم|أيام|يومان|يومين)|(\d+)\s*(?:d|days?)\s*ago/);
+  if (dayM) {
+    const days = text.includes('يومان') || text.includes('يومين') ? 2 : parseInt(dayM[1] || dayM[2] || '1', 10) || 1;
+    return now - days * 86_400_000;
+  }
+  if (/(?:yesterday|أمس)/i.test(text)) return now - 86_400_000;
+
+  const wkM = text.match(/(?:قبل|منذ)\s*(\d+)?\s*(?:أسبوع|أسابيع|اسبوع)|(\d+)\s*(?:w|wk|wks|weeks?)\s*ago/);
+  if (wkM) return now - (parseInt(wkM[1] || wkM[2] || '1', 10) || 1) * 7 * 86_400_000;
+
+  if (dateStr) {
+    const parsed = Date.parse(dateStr);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  const yrM = text.match(/\b(202[4-9])\b/);
+  if (yrM) return Date.parse(`${yrM[1]}-01-01`);
+  return 0;
+}
+
+function formatClientPublishedDate(
+  item: { date?: string; publishedDate?: string; timestamp?: number; snippet?: string },
+  lang: 'ar' | 'en'
+): string {
+  const raw = (item.publishedDate || item.date || '').trim();
+  if (raw && (raw.includes('منذ') || raw.includes('اليوم') || raw.includes('أمس') || raw.includes('الآن') || raw.includes('ago') || raw.includes('Today') || raw.includes('Yesterday'))) {
+    return raw;
+  }
+  const ts = parseClientRecencyTs(raw, item.snippet, item.timestamp);
+  if (!ts || ts <= 0) return raw;
+  const now = Date.now();
+  const diffMs = Math.max(0, now - ts);
+  const diffMin = Math.floor(diffMs / 60_000);
+  const diffHrs = Math.floor(diffMs / 3_600_000);
+  const isAr = lang === 'ar';
+  const d = new Date(ts);
+  const timeStr = d.toLocaleTimeString(isAr ? 'ar-SA' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  if (diffMin < 2) return isAr ? 'الآن' : 'Just now';
+  if (diffMin < 60) return isAr ? `منذ ${diffMin} دقيقة` : `${diffMin}m ago`;
+  if (diffHrs < 6) return isAr ? `منذ ${diffHrs} ${diffHrs === 1 ? 'ساعة' : 'ساعات'} · ${timeStr}` : `${diffHrs}h ago · ${timeStr}`;
+  const today = new Date();
+  const isToday = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate();
+  if (isToday) return isAr ? `اليوم - ${timeStr}` : `Today - ${timeStr}`;
+  const yesterday = new Date(today.getTime() - 86_400_000);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() && d.getMonth() === yesterday.getMonth() && d.getDate() === yesterday.getDate();
+  if (isYesterday) return isAr ? `أمس - ${timeStr}` : `Yesterday - ${timeStr}`;
+  const datePart = d.toLocaleDateString(isAr ? 'ar-SA-u-nu-latn' : 'en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: d.getFullYear() !== today.getFullYear() ? 'numeric' : undefined,
+  });
+  return `${datePart} · ${timeStr}`;
+}
+
+const ResultThumbnail: React.FC<{
+  thumbnail?: string;
+  domain: string;
+  title: string;
+  isLightTheme: boolean;
+  isVideo?: boolean;
+  videoDuration?: string;
+  isBook?: boolean;
+  isArabic?: boolean;
+}> = React.memo(({ thumbnail, domain, title, isLightTheme, isVideo = false, videoDuration, isBook = false, isArabic = true }) => {
+  const candidates = React.useMemo(() => {
+    const list: string[] = [];
+    const push = (u?: string) => {
+      if (u && !list.includes(u)) list.push(u);
+    };
+    if (thumbnail) {
+      push(apiUrl(`/api/media?url=${encodeURIComponent(thumbnail)}&unlock=1`));
+      push(thumbnail);
+    }
+    if (domain) {
+      push(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=128`);
+    }
+    return list;
+  }, [thumbnail, domain]);
+
+  const [idx, setIdx] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setIdx(0);
+    setLoaded(false);
+  }, [thumbnail, domain]);
+
+  const currentSrc = candidates[idx];
+  const isFaviconFallback = Boolean(currentSrc && currentSrc.includes('s2/favicons'));
+  const boxCls = isBook ? 'w-16 h-22' : 'w-24 sm:w-32 aspect-video';
+
+  return (
+    <div
+      className={`relative ${boxCls} rounded-lg overflow-hidden shrink-0 border flex items-center justify-center ${
+        isLightTheme ? 'border-slate-200 bg-slate-100' : 'border-slate-700/80 bg-[#0d1424]'
+      }`}
+    >
+      {currentSrc ? (
+        <>
+          {!loaded && (
+            <div className="absolute inset-0 bg-slate-700/20 animate-pulse pointer-events-none" aria-hidden="true" />
+          )}
+          <img
+            src={currentSrc}
+            alt={title}
+            loading="lazy"
+            decoding="async"
+            fetchPriority="low"
+            referrerPolicy="no-referrer"
+            onLoad={() => setLoaded(true)}
+            onError={() => {
+              setLoaded(false);
+              setIdx((p) => p + 1);
+            }}
+            className={`transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'} ${
+              isFaviconFallback ? 'w-9 h-9 object-contain rounded-md' : 'w-full h-full object-cover'
+            }`}
+          />
+        </>
+      ) : (
+        <div className="flex flex-col items-center justify-center text-slate-400">
+          {isVideo ? <Video className="w-5 h-5 opacity-75" /> : <Globe className="w-5 h-5 opacity-60" />}
+        </div>
+      )}
+
+      {isVideo && (
+        <>
+          <div className="absolute inset-0 flex items-center justify-center bg-black/20 pointer-events-none">
+            <div className="w-7 h-7 rounded-full bg-black/80 border border-white/30 text-white flex items-center justify-center shadow">
+              <Play className="w-3 h-3 fill-white ms-0.5" />
+            </div>
+          </div>
+          <span className="absolute top-1 start-1 px-1.5 py-0.5 rounded bg-rose-600/95 text-white text-[9.5px] font-bold leading-none shadow-sm pointer-events-none">
+            ▶ {isArabic ? 'فيديو' : 'Video'}
+          </span>
+          {videoDuration && (
+            <span className="absolute bottom-1 end-1 px-1 py-0.5 rounded bg-black/85 text-white text-[9.5px] font-mono leading-none tabular-nums pointer-events-none">
+              {videoDuration}
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  );
+});
 
 export const WebSearchView: React.FC<WebSearchViewProps> = ({
   initialQuery = '',
@@ -731,9 +1093,19 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [translatedSerpMap, setTranslatedSerpMap] = useState<Record<string, string>>({});
   const [isTranslatingSerp, setIsTranslatingSerp] = useState(false);
   const [queryInput, setQueryInput] = useState(initialQuery || activeResult?.query || searchDraft || '');
+  const [hasDomSearchText, setHasDomSearchText] = useState(
+    Boolean(initialQuery || activeResult?.query || searchDraft)
+  );
   const [committedQuery, setCommittedQuery] = useState(initialQuery || activeResult?.query || '');
+  const [selectedEngine, setSelectedEngine] = useState<SearchEngineId>('all');
   const [activeTab, setActiveTab] = useState<SerpTab>('all');
+  const [activeGoggle, setActiveGoggle] = useState<GoggleId>('all');
+  const [enabledGoggles, setEnabledGoggles] = useState<GoggleId[]>(() => readBrowserPrefs().enabledGoggles);
   const [serpCache, setSerpCache] = useState<Record<string, WebSerpResponse>>({});
+  const [extraResultsByKey, setExtraResultsByKey] = useState<Record<string, SerpWebResult[]>>({});
+  const [loadedPageByKey, setLoadedPageByKey] = useState<Record<string, number>>({});
+  const [hasMoreByKey, setHasMoreByKey] = useState<Record<string, boolean>>({});
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isLoadingSerp, setIsLoadingSerp] = useState(false);
   const [serpError, setSerpError] = useState<string | null>(null);
   const [overviewExpanded, setOverviewExpanded] = useState(false);
@@ -751,13 +1123,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [activeVideo, setActiveVideo] = useState<SerpVideoResult | null>(null);
   const [activeImage, setActiveImage] = useState<SerpImageResult | null>(null);
-  const [previewSite, setPreviewSite] = useState<{
-    url: string;
-    title: string;
-    domain?: string;
-    reloadKey: number;
-  } | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
+  const [inAppViewer, setInAppViewer] = useState<InAppViewerState | null>(null);
   const [relatedMediaMap, setRelatedMediaMap] = useState<
     Record<string, { images: SerpImageResult[]; videos: SerpVideoResult[] }>
   >({});
@@ -805,19 +1171,40 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<any>(null);
   const activeFetchRef = useRef<AbortController | null>(null);
+  const activeAiStreamRef = useRef<AbortController | null>(null);
+  const viewerFetchAbortRef = useRef<AbortController | null>(null);
+  const viewerLoadTimerRef = useRef<number | null>(null);
+  const serpCacheRef = useRef<Record<string, WebSerpResponse>>({});
   const attemptedKeyRef = useRef<string>('');
   const isComposingRef = useRef<boolean>(false);
+  const resultsScrollRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef<number>(0);
   const lastScrollTopRef = useRef<number>(0);
-  const suggestCacheRef = useRef<Map<string, { items: string[]; expiresAt: number }>>(new Map());
+  const [streamedAiOverview, setStreamedAiOverview] = useState<Record<string, string>>({});
+  const [isStreamingAi, setIsStreamingAi] = useState(false);
   const [homeSuggestions, setHomeSuggestions] = useState<string[]>([]);
   const [isLoadingHomeSuggestions, setIsLoadingHomeSuggestions] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const [showAppsMenu, setShowAppsMenu] = useState(false);
 
-  // 300ms Debounced Draft Persistence + Cached Autocomplete suggestions (paused while composing)
+  // Keep serpCacheRef synced so fetchSerpData stays referentially stable (prevents double-fetches & re-render cascades)
+  useEffect(() => {
+    serpCacheRef.current = serpCache;
+  }, [serpCache]);
+
+  // Abort any in-flight search or AI stream when unmounting
+  useEffect(() => {
+    return () => {
+      activeFetchRef.current?.abort();
+      activeAiStreamRef.current?.abort();
+    };
+  }, []);
+
+  // 220ms Debounced Draft Persistence + Dual-Layer Cached Autocomplete suggestions (paused while composing)
   useEffect(() => {
     const controller = new AbortController();
+    let timeoutId: number | null = null;
     const timer = setTimeout(async () => {
       if (isComposingRef.current) return;
       if (!committedQuery || queryInput !== committedQuery) {
@@ -842,14 +1229,14 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         setIsLoadingHomeSuggestions(false);
         return;
       }
-      const cacheKey = trimmed.toLowerCase();
-      const cached = suggestCacheRef.current.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        setHomeSuggestions(cached.items);
+      const cached = getCachedSuggestions(trimmed);
+      if (cached) {
+        setHomeSuggestions(cached);
         setIsLoadingHomeSuggestions(false);
         return;
       }
       setIsLoadingHomeSuggestions(true);
+      timeoutId = window.setTimeout(() => controller.abort(), 2800);
       try {
         const res = await fetch(`/api/search/suggest?q=${encodeURIComponent(trimmed)}`, {
           signal: controller.signal,
@@ -857,22 +1244,20 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         if (res.ok) {
           const data = await res.json();
           const items = Array.isArray(data.suggestions) ? data.suggestions.slice(0, 6) : [];
-          if (suggestCacheRef.current.size >= 40) {
-            const oldestKey = suggestCacheRef.current.keys().next().value;
-            if (oldestKey) suggestCacheRef.current.delete(oldestKey);
-          }
-          suggestCacheRef.current.set(cacheKey, { items, expiresAt: Date.now() + 5 * 60 * 1000 });
+          if (items.length > 0) setCachedSuggestions(trimmed, items);
           setHomeSuggestions(items);
         }
       } catch {
-        // ignore
+        // ignore aborted or failed fetches
       } finally {
-        setIsLoadingHomeSuggestions(false);
+        if (timeoutId !== null) window.clearTimeout(timeoutId);
+        if (!controller.signal.aborted) setIsLoadingHomeSuggestions(false);
       }
-    }, 300);
+    }, 220);
 
     return () => {
       clearTimeout(timer);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [queryInput, committedQuery, onDraftChange]);
@@ -885,7 +1270,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       // ignore
     }
     if (committedQuery) {
-      fetchSerpData(committedQuery, activeTab, false, mode, manualUnlocked, safeSearchOff);
+      fetchSerpData(committedQuery, activeTab, false, mode, manualUnlocked, safeSearchOff, timeSort, selectedEngine);
     }
   };
 
@@ -898,7 +1283,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       // ignore
     }
     if (committedQuery) {
-      fetchSerpData(committedQuery, activeTab, false, langMode, next, safeSearchOff);
+      fetchSerpData(committedQuery, activeTab, false, langMode, next, safeSearchOff, timeSort, selectedEngine);
     }
   };
 
@@ -907,7 +1292,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     setSafeSearchOff(next);
     writeSafeSearchOff(next);
     if (committedQuery) {
-      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, next);
+      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, next, timeSort, selectedEngine);
     }
   };
 
@@ -921,16 +1306,196 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     };
   }, []);
 
+  const openReaderFallback = useCallback(
+    async (targetUrl: string, fallbackTitle: string) => {
+      try {
+        const res = await fetch(
+          apiUrl(`/api/reader?url=${encodeURIComponent(targetUrl)}&safesearch=${safeSearchOff ? 'off' : 'on'}`)
+        );
+        const data = await res.json();
+        if (res.ok && (data?.text || (Array.isArray(data?.images) && data.images.length > 0))) {
+          const textStr = String(data.text || '');
+          const isRtlDoc = /[\u0600-\u06FF]/.test(`${data.title || ''} ${textStr.slice(0, 300)}`);
+          setInAppViewer((prev) =>
+            prev && prev.url === targetUrl
+              ? {
+                  ...prev,
+                  title: data.title || prev.title || fallbackTitle,
+                  mode: 'reader',
+                  loading: false,
+                  readerData: {
+                    title: data.title || fallbackTitle,
+                    description: data.description || '',
+                    text: textStr,
+                    images: Array.isArray(data.images) ? data.images : [],
+                    links: Array.isArray(data.links) ? data.links : [],
+                    dir: isRtlDoc ? 'rtl' : 'ltr',
+                  },
+                }
+              : prev
+          );
+          return;
+        }
+      } catch {
+        // ignore reader failure
+      }
+      setInAppViewer((prev) => (prev && prev.url === targetUrl ? { ...prev, loading: false } : prev));
+    },
+    [safeSearchOff]
+  );
+
+  const openInAppSiteViewer = useCallback(
+    (rawUrl: string, rawTitle?: string, preserveScroll = true) => {
+      const targetUrl = normalizeExternalUrl(rawUrl);
+      if (!targetUrl) return;
+      if (preserveScroll && resultsScrollRef.current) {
+        savedScrollTopRef.current = resultsScrollRef.current.scrollTop;
+      }
+
+      if (viewerFetchAbortRef.current) {
+        viewerFetchAbortRef.current.abort();
+        viewerFetchAbortRef.current = null;
+      }
+      if (viewerLoadTimerRef.current !== null) {
+        window.clearTimeout(viewerLoadTimerRef.current);
+        viewerLoadTimerRef.current = null;
+      }
+
+      const domain = getHostnameClean(targetUrl);
+      const title = (rawTitle || domain || targetUrl).trim();
+      const ytId = extractYouTubeVideoId(targetUrl);
+      if (ytId) {
+        setInAppViewer({
+          url: targetUrl,
+          title,
+          domain,
+          mode: 'youtube',
+          reloadKey: Date.now(),
+          loading: false,
+        });
+        return;
+      }
+
+      // Synchronous instant cache hit from background prefetching
+      const cached = getCachedHybridHtml(targetUrl, safeSearchOff);
+      if (cached && cached.kind === 'html' && cached.html) {
+        setInAppViewer({
+          url: cached.finalUrl || targetUrl,
+          title: cached.title || title,
+          domain: getHostnameClean(cached.finalUrl || targetUrl),
+          mode: 'hybrid',
+          reloadKey: Date.now(),
+          hybridHtml: cached.html,
+          loading: false,
+        });
+        return;
+      }
+
+      setInAppViewer({
+        url: targetUrl,
+        title,
+        domain,
+        mode: 'hybrid',
+        reloadKey: Date.now(),
+        loading: true,
+      });
+
+      const controller = new AbortController();
+      viewerFetchAbortRef.current = controller;
+
+      fetchHybridPageHtml(targetUrl, controller.signal, safeSearchOff)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          if (viewerLoadTimerRef.current !== null) {
+            window.clearTimeout(viewerLoadTimerRef.current);
+            viewerLoadTimerRef.current = null;
+          }
+          const htmlStr = res.html || '';
+          const isBlockedOrCloudflare =
+            /Just a moment|Cloudflare|Checking your browser|Access Denied|Attention Required|captcha/i.test(htmlStr) ||
+            htmlStr.length < 350;
+
+          if (isBlockedOrCloudflare) {
+            void openReaderFallback(targetUrl, title);
+            return;
+          }
+
+          setInAppViewer((prev) => {
+            if (!prev || prev.url !== targetUrl) return prev;
+            return {
+              ...prev,
+              title: res.title || prev.title,
+              domain: getHostnameClean(res.finalUrl || targetUrl),
+              mode: 'hybrid',
+              hybridHtml: htmlStr,
+              loading: false,
+            };
+          });
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          void openReaderFallback(targetUrl, title);
+        });
+
+      viewerLoadTimerRef.current = window.setTimeout(() => {
+        setInAppViewer((prev) => {
+          if (!prev || prev.url !== targetUrl || !prev.loading) return prev;
+          if (!prev.hybridHtml) {
+            void openReaderFallback(targetUrl, title);
+          }
+          return { ...prev, loading: false };
+        });
+      }, 3800);
+    },
+    [safeSearchOff, openReaderFallback]
+  );
+
+  const closeInAppViewer = useCallback(() => {
+    if (viewerFetchAbortRef.current) {
+      viewerFetchAbortRef.current.abort();
+      viewerFetchAbortRef.current = null;
+    }
+    if (viewerLoadTimerRef.current !== null) {
+      window.clearTimeout(viewerLoadTimerRef.current);
+      viewerLoadTimerRef.current = null;
+    }
+    setInAppViewer(null);
+    requestAnimationFrame(() => {
+      if (resultsScrollRef.current && savedScrollTopRef.current > 0) {
+        resultsScrollRef.current.scrollTop = savedScrollTopRef.current;
+      }
+    });
+  }, []);
+
   useEffect(() => {
-    if (!previewSite || !previewLoading) return;
-    const tmr = window.setTimeout(() => setPreviewLoading(false), 5000);
-    return () => window.clearTimeout(tmr);
-  }, [previewSite, previewLoading]);
+    return () => {
+      viewerFetchAbortRef.current?.abort();
+      if (viewerLoadTimerRef.current !== null) {
+        window.clearTimeout(viewerLoadTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Listen for in-iframe link clicks and layout failure signals from hybrid srcDoc pages
+  useEffect(() => {
+    if (!inAppViewer) return;
+    const onMessage = (evt: MessageEvent) => {
+      const payload = evt.data;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'webnova-hybrid-nav' && typeof payload.url === 'string') {
+        openInAppSiteViewer(payload.url, undefined, false);
+      } else if (payload.type === 'webnova-hybrid-layout-broken') {
+        void openReaderFallback(inAppViewer.url, inAppViewer.title);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [inAppViewer, openInAppSiteViewer, openReaderFallback]);
 
   const searchBackRef = React.useRef<() => boolean>(() => false);
   searchBackRef.current = () => {
-    if (previewSite) {
-      setPreviewSite(null);
+    if (inAppViewer) {
+      closeInAppViewer();
       return true;
     }
     if (activeVideo) {
@@ -980,6 +1545,104 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       .catch(() => {});
   }, []);
 
+  // Stream AI Overview progressively in background AFTER live results are already visible
+  const startAiOverviewStream = useCallback(
+    async (
+      key: string,
+      query: string,
+      lang: 'ar' | 'en',
+      sources: SerpWebResult[]
+    ) => {
+      if (activeAiStreamRef.current) {
+        activeAiStreamRef.current.abort();
+      }
+      const controller = new AbortController();
+      activeAiStreamRef.current = controller;
+      setIsStreamingAi(true);
+      let accumulated = '';
+      const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+
+      try {
+        const res = await fetch(apiUrl('/api/web-serp/ai-stream'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query,
+            lang,
+            sources: sources.slice(0, 6).map((s) => ({
+              title: s.title,
+              domain: s.domain,
+              snippet: s.snippet,
+            })),
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let flushRaf: number | null = null;
+
+        const scheduleFlush = () => {
+          if (flushRaf !== null) return;
+          flushRaf = window.requestAnimationFrame(() => {
+            flushRaf = null;
+            if (!controller.signal.aborted && accumulated) {
+              setStreamedAiOverview((prev) =>
+                prev[key] === accumulated ? prev : { ...prev, [key]: accumulated }
+              );
+            }
+          });
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const jsonStr = trimmed.slice(5).trim();
+            if (!jsonStr) continue;
+            try {
+              const evt = JSON.parse(jsonStr);
+              if (evt.delta) {
+                accumulated += evt.delta;
+                scheduleFlush();
+              }
+              if (evt.done) break;
+            } catch {
+              // ignore malformed SSE chunk
+            }
+          }
+        }
+        if (flushRaf !== null) {
+          window.cancelAnimationFrame(flushRaf);
+        }
+        if (accumulated && !controller.signal.aborted) {
+          setStreamedAiOverview((prev) => ({ ...prev, [key]: accumulated }));
+          const existing = serpCacheRef.current[key];
+          if (existing) {
+            const updated = { ...existing, aiOverview: accumulated, aiStreamAvailable: false };
+            serpCacheRef.current = { ...serpCacheRef.current, [key]: updated };
+            setCachedSerp(key, updated);
+          }
+        }
+      } catch {
+        // Silently keep instant factual overview on abort or network failure
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (activeAiStreamRef.current === controller) {
+          setIsStreamingAi(false);
+        }
+      }
+    },
+    []
+  );
+
   const fetchSerpData = useCallback(
     async (
       query: string,
@@ -988,7 +1651,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       langOverride?: SearchLangMode,
       unlockOverride?: boolean,
       safeSearchOffOverride?: boolean,
-      timeSortOverride?: TimeSortFilter
+      timeSortOverride?: TimeSortFilter,
+      engineOverride?: SearchEngineId
     ) => {
       const clean = query.trim();
       if (!clean) return;
@@ -997,53 +1661,107 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       const effectiveSafeOff =
         typeof safeSearchOffOverride === 'boolean' ? safeSearchOffOverride : safeSearchOff;
       const effectiveTimeSort = timeSortOverride || timeSort;
-      const dsTag = dataSaverEnabled ? 'ds1' : 'ds0';
-      const cacheKey = `${clean.toLowerCase()}::${tab}::${effectiveMode}::${effectiveTimeSort}::${dsTag}::${effectiveUnlock ? 'u' : 's'}::${
-        effectiveSafeOff ? 'ss0' : 'ss1'
-      }`;
-      if (!force && serpCache[cacheKey]) {
-        setSerpError(null);
-        return;
-      }
+      const effectiveEngine = engineOverride || selectedEngine;
+      const cacheKey = buildSerpCacheKey(
+        clean,
+        tab,
+        effectiveMode,
+        effectiveTimeSort,
+        Boolean(dataSaverEnabled),
+        effectiveUnlock,
+        effectiveSafeOff,
+        1,
+        effectiveEngine
+      );
 
+      // Always cancel any in-flight search & AI stream immediately when starting a new search/tab fetch
       if (activeFetchRef.current) {
         activeFetchRef.current.abort();
+        activeFetchRef.current = null;
       }
+      if (activeAiStreamRef.current) {
+        activeAiStreamRef.current.abort();
+        activeAiStreamRef.current = null;
+        setIsStreamingAi(false);
+      }
+
+      // Check dual-layer cache (state ref -> global LRU memory + localStorage) for instant results
+      if (!force) {
+        const hit = serpCacheRef.current[cacheKey] || getCachedSerp(cacheKey);
+        if (hit) {
+          if (!serpCacheRef.current[cacheKey]) {
+            serpCacheRef.current = { ...serpCacheRef.current, [cacheKey]: hit };
+            setSerpCache((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: hit }));
+          }
+          setSerpError(null);
+          setIsLoadingSerp(false);
+          return;
+        }
+      }
+
       const controller = new AbortController();
       activeFetchRef.current = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 7500);
 
       setIsLoadingSerp(true);
       setSerpError(null);
       try {
         const res = await fetch(
-          `/api/web-serp?q=${encodeURIComponent(clean)}&tab=${encodeURIComponent(tab)}&lang=${encodeURIComponent(
+          `/api/web-serp?q=${encodeURIComponent(clean)}&tab=${encodeURIComponent(tab)}&engine=${encodeURIComponent(
+            effectiveEngine
+          )}&lang=${encodeURIComponent(
             effectiveMode
           )}&timeSort=${encodeURIComponent(effectiveTimeSort)}&datasaver=${dataSaverEnabled ? '1' : '0'}${
             effectiveUnlock ? '&unlock=1' : ''
           }&safesearch=${effectiveSafeOff ? 'off' : 'on'}`,
           { signal: controller.signal }
         );
-        const data = await res.json();
+        const data = (await res.json()) as WebSerpResponse;
         if (!res.ok) {
           throw new Error(
             data.error ||
               (effectiveMode === 'en' ? UI_TEXT.en.fetchErrorFallback : UI_TEXT.ar.fetchErrorFallback)
           );
         }
+        serpCacheRef.current = { ...serpCacheRef.current, [cacheKey]: data };
+        setCachedSerp(cacheKey, data);
         setSerpCache((prev) => ({ ...prev, [cacheKey]: data }));
+        setIsLoadingSerp(false);
+
+        // Kick off non-blocking SSE AI Overview stream after results are already rendered
+        if (
+          data.aiStreamAvailable &&
+          !dataSaverEnabled &&
+          (tab === 'all' || tab === 'ai') &&
+          !controller.signal.aborted
+        ) {
+          const streamLang: 'ar' | 'en' = data.lang === 'en' ? 'en' : 'ar';
+          void startAiOverviewStream(cacheKey, clean, streamLang, data.results || []);
+        }
       } catch (err: any) {
-        if (err?.name === 'AbortError') return;
+        if (err?.name === 'AbortError') {
+          if (activeFetchRef.current === controller) {
+            setSerpError(
+              effectiveMode === 'en'
+                ? 'Request timed out — please retry.'
+                : 'استغرق جلب النتائج وقتاً أطول من المعتاد — يمكنك إعادة المحاولة.'
+            );
+          }
+          return;
+        }
         setSerpError(
           err?.message ||
             (effectiveMode === 'en' ? UI_TEXT.en.connectErrorFallback : UI_TEXT.ar.connectErrorFallback)
         );
       } finally {
+        window.clearTimeout(timeoutId);
         if (activeFetchRef.current === controller) {
+          activeFetchRef.current = null;
           setIsLoadingSerp(false);
         }
       }
     },
-    [serpCache, langMode, manualUnlocked, safeSearchOff, timeSort, dataSaverEnabled]
+    [langMode, manualUnlocked, safeSearchOff, timeSort, selectedEngine, dataSaverEnabled, startAiOverviewStream]
   );
 
   // Sync incoming initialQuery from App / SearchOverlay / BrowserChrome and fetch on remount if needed
@@ -1051,20 +1769,38 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     if (isComposingRef.current) return;
     const incoming = (initialQuery || activeResult?.query || '').trim();
     if (!incoming) return;
-    const ssTag = safeSearchOff ? 'ss0' : 'ss1';
-    const dsTag = dataSaverEnabled ? 'ds1' : 'ds0';
     if (incoming !== committedQuery) {
       setQueryInput(incoming);
       setCommittedQuery(incoming);
       setActiveTab('all');
       setOverviewExpanded(false);
-      attemptedKeyRef.current = `${incoming.toLowerCase()}::all::${langMode}::${timeSort}::${dsTag}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
-      fetchSerpData(incoming, 'all');
+      attemptedKeyRef.current = buildSerpCacheKey(
+        incoming,
+        'all',
+        langMode,
+        timeSort,
+        Boolean(dataSaverEnabled),
+        manualUnlocked,
+        safeSearchOff,
+        1,
+        selectedEngine
+      );
+      fetchSerpData(incoming, 'all', false, langMode, manualUnlocked, safeSearchOff, timeSort, selectedEngine);
     } else {
-      const key = `${incoming.toLowerCase()}::${activeTab}::${langMode}::${timeSort}::${dsTag}::${manualUnlocked ? 'u' : 's'}::${ssTag}`;
-      if (!serpCache[key] && attemptedKeyRef.current !== key) {
+      const key = buildSerpCacheKey(
+        incoming,
+        activeTab,
+        langMode,
+        timeSort,
+        Boolean(dataSaverEnabled),
+        manualUnlocked,
+        safeSearchOff,
+        1,
+        selectedEngine
+      );
+      if (!serpCacheRef.current[key] && !getCachedSerp(key) && attemptedKeyRef.current !== key) {
         attemptedKeyRef.current = key;
-        fetchSerpData(incoming, activeTab);
+        fetchSerpData(incoming, activeTab, false, langMode, manualUnlocked, safeSearchOff, timeSort, selectedEngine);
       }
     }
   }, [
@@ -1076,8 +1812,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     manualUnlocked,
     safeSearchOff,
     timeSort,
+    selectedEngine,
     dataSaverEnabled,
-    serpCache,
     fetchSerpData,
   ]);
 
@@ -1089,65 +1825,164 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     return () => window.removeEventListener('click', handler);
   }, [openMenuUrl]);
 
-  const executeSearch = (raw: string, tabOverride?: SerpTab) => {
+  useEffect(() => {
+    const onPrefs = () => setEnabledGoggles(readBrowserPrefs().enabledGoggles);
+    window.addEventListener(BRAVE_PREFS_CHANGED_EVENT, onPrefs);
+    return () => window.removeEventListener(BRAVE_PREFS_CHANGED_EVENT, onPrefs);
+  }, []);
+
+  const executeSearch = (raw: string, tabOverride?: SerpTab, engineOverride?: SearchEngineId) => {
     const clean = raw.trim();
     if (!clean) return;
     isComposingRef.current = false;
     setHomeSuggestions([]);
-    if (isProbablyUrl(clean) && onOpenUrlDirect) {
+    const targetEngine = engineOverride || selectedEngine;
+    if (engineOverride) setSelectedEngine(engineOverride);
+
+    // Brave Bangs shortcuts (!w, !yt, !r, !g, !b, !gh, !so, !brave, !ddg)
+    const bangLang: 'ar' | 'en' = langMode === 'en' ? 'en' : 'ar';
+    const bangHit = resolveBangQuery(clean, bangLang);
+    if (bangHit && onOpenUrlDirect) {
       if (onClearDraft) onClearDraft();
-      onOpenUrlDirect(normalizeExternalUrl(clean), clean);
+      setNotice(
+        bangLang === 'en'
+          ? `Opening ${bangHit.bang.labelEn} (${bangHit.bang.bang}) for "${bangHit.query}"`
+          : `فتح ${bangHit.bang.labelAr} (${bangHit.bang.bang}) للبحث عن "${bangHit.query}"`
+      );
+      window.setTimeout(() => setNotice(null), 2600);
+      openInAppSiteViewer(bangHit.url, `${bangHit.bang.labelAr}: ${bangHit.query}`, false);
+      return;
+    }
+
+    if (isProbablyUrl(clean)) {
+      if (onClearDraft) onClearDraft();
+      openInAppSiteViewer(normalizeExternalUrl(clean), clean, false);
       return;
     }
     const targetTab = tabOverride || activeTab;
     setQueryInput(clean);
     setCommittedQuery(clean);
     setOverviewExpanded(false);
+    setActiveGoggle('all');
     if (onClearDraft) onClearDraft();
     if (tabOverride) setActiveTab(tabOverride);
     onSearch(clean);
-    fetchSerpData(clean, targetTab);
+    fetchSerpData(clean, targetTab, false, langMode, manualUnlocked, safeSearchOff, timeSort, targetEngine);
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    executeSearch(queryInput, activeTab === 'images' || activeTab === 'videos' || activeTab === 'news' ? activeTab : 'all');
+    const liveVal = searchInputRef.current?.value ?? queryInput;
+    executeSearch(
+      liveVal,
+      activeTab === 'images' || activeTab === 'videos' || activeTab === 'news' || activeTab === 'discussions'
+        ? activeTab
+        : 'all'
+    );
   };
 
   const handleSelectTab = (tab: SerpTab) => {
     setActiveTab(tab);
     if (committedQuery) {
-      fetchSerpData(committedQuery, tab);
+      fetchSerpData(committedQuery, tab, false, langMode, manualUnlocked, safeSearchOff, timeSort, selectedEngine);
+    }
+  };
+
+  const handleSelectEngine = (engId: SearchEngineId) => {
+    setSelectedEngine(engId);
+    const liveQuery = (searchInputRef.current?.value ?? queryInput).trim();
+    if (committedQuery) {
+      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, safeSearchOff, timeSort, engId);
+    } else if (liveQuery) {
+      executeSearch(liveQuery, activeTab, engId);
+    } else {
+      searchInputRef.current?.focus();
+    }
+  };
+
+  const handleLoadMoreResults = async () => {
+    if (!committedQuery || !cacheKey || isLoadingMore) return;
+    const nextPage = (loadedPageByKey[cacheKey] || currentSerp?.page || 1) + 1;
+    setIsLoadingMore(true);
+    try {
+      const res = await fetch(
+        `/api/web-serp?q=${encodeURIComponent(committedQuery)}&tab=${encodeURIComponent(
+          activeTab
+        )}&engine=${encodeURIComponent(selectedEngine)}&lang=${encodeURIComponent(
+          langMode
+        )}&timeSort=${encodeURIComponent(timeSort)}&datasaver=${dataSaverEnabled ? '1' : '0'}${
+          manualUnlocked ? '&unlock=1' : ''
+        }&safesearch=${safeSearchOff ? 'off' : 'on'}&page=${nextPage}`
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as WebSerpResponse;
+      const newItems = Array.isArray(data.results) ? data.results : [];
+      if (newItems.length > 0) {
+        setExtraResultsByKey((prev) => {
+          const existing = [...(currentSerp?.results || []), ...(prev[cacheKey] || [])];
+          const seen = new Set(existing.map((r) => r.url.replace(/\/+$/, '').toLowerCase()));
+          const uniqueNew = newItems.filter((item) => {
+            const k = item.url.replace(/\/+$/, '').toLowerCase();
+            if (!k || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          return { ...prev, [cacheKey]: [...(prev[cacheKey] || []), ...uniqueNew] };
+        });
+      }
+      setLoadedPageByKey((prev) => ({ ...prev, [cacheKey]: nextPage }));
+      setHasMoreByKey((prev) => ({ ...prev, [cacheKey]: Boolean(data.hasMore && newItems.length > 0) }));
+    } catch {
+      // ignore transient load-more error
+    } finally {
+      setIsLoadingMore(false);
     }
   };
 
   const handleOpenLiveUrl = (url: string, title?: string) => {
     setOpenMenuUrl(null);
-    if (onOpenUrlDirect) {
-      onOpenUrlDirect(url, title);
-    } else if (onOpenSourceInTab) {
-      onOpenSourceInTab({ title: title || url, url });
-    }
+    openInAppSiteViewer(url, title, true);
   };
 
   const handleChangeTimeSort = (next: TimeSortFilter) => {
     setTimeSort(next);
     if (committedQuery) {
-      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, safeSearchOff, next);
+      fetchSerpData(committedQuery, activeTab, false, langMode, manualUnlocked, safeSearchOff, next, selectedEngine);
     }
   };
 
-  const unlockFlag = manualUnlocked ? 'u' : 's';
-  const safeFlag = safeSearchOff ? 'ss0' : 'ss1';
-  const dsFlag = dataSaverEnabled ? 'ds1' : 'ds0';
   const cacheKey = committedQuery
-    ? `${committedQuery.toLowerCase()}::${activeTab}::${langMode}::${timeSort}::${dsFlag}::${unlockFlag}::${safeFlag}`
+    ? buildSerpCacheKey(
+        committedQuery,
+        activeTab,
+        langMode,
+        timeSort,
+        Boolean(dataSaverEnabled),
+        manualUnlocked,
+        safeSearchOff,
+        1,
+        selectedEngine
+      )
     : '';
-  const currentSerp: WebSerpResponse | undefined = cacheKey ? serpCache[cacheKey] : undefined;
+  const currentSerp: WebSerpResponse | undefined = cacheKey
+    ? serpCache[cacheKey] || getCachedSerp(cacheKey) || undefined
+    : undefined;
   const fallbackAllKey = committedQuery
-    ? `${committedQuery.toLowerCase()}::all::${langMode}::${timeSort}::${dsFlag}::${unlockFlag}::${safeFlag}`
+    ? buildSerpCacheKey(
+        committedQuery,
+        'all',
+        langMode,
+        timeSort,
+        Boolean(dataSaverEnabled),
+        manualUnlocked,
+        safeSearchOff,
+        1,
+        selectedEngine
+      )
     : '';
-  const cachedAll = fallbackAllKey ? serpCache[fallbackAllKey] : undefined;
+  const cachedAll = fallbackAllKey
+    ? serpCache[fallbackAllKey] || getCachedSerp(fallbackAllKey) || undefined
+    : undefined;
 
   const effectiveLang: 'ar' | 'en' = langMode === 'en' ? 'en' : 'ar';
   const serpDir: 'rtl' | 'ltr' = effectiveLang === 'ar' ? 'rtl' : 'ltr';
@@ -1253,13 +2088,71 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const loading = isLoadingSerp || (!currentSerp && parentSearching && !serpError);
+  const hasWarmCrossTabData =
+    (activeTab === 'images' && (cachedAll?.images?.length || 0) > 0) ||
+    ((activeTab === 'videos' || activeTab === 'shorts') && (cachedAll?.videos?.length || 0) > 0);
+  const loading = (isLoadingSerp && !hasWarmCrossTabData) || (!currentSerp && !hasWarmCrossTabData && parentSearching && !serpError);
   const aiText =
+    (cacheKey && streamedAiOverview[cacheKey]) ||
     currentSerp?.aiOverview ||
     (activeTab === 'all' || activeTab === 'ai' ? activeResult?.answer || '' : '');
-  const webResults: SerpWebResult[] = currentSerp?.results || [];
-  const imageResults: SerpImageResult[] = currentSerp?.images || [];
-  const videoResults: SerpVideoResult[] = currentSerp?.videos || [];
+  const rawWebResults: SerpWebResult[] = [
+    ...(currentSerp?.results || []),
+    ...((cacheKey && extraResultsByKey[cacheKey]) || []),
+  ];
+  const goggledResults: SerpWebResult[] =
+    activeTab === 'discussions' ? rawWebResults : applyGoggleToResults(rawWebResults, activeGoggle);
+  const webResults: SerpWebResult[] = React.useMemo(() => {
+    if (timeSort === 'all' && activeTab !== 'news') return goggledResults;
+    return goggledResults
+      .map((item, idx) => ({
+        item,
+        idx,
+        ts: parseClientRecencyTs(item.publishedDate || item.date, item.snippet, item.timestamp),
+      }))
+      .sort((a, b) => {
+        if (b.ts !== a.ts) return b.ts - a.ts;
+        return a.idx - b.idx;
+      })
+      .map((entry) => entry.item);
+  }, [goggledResults, timeSort, activeTab]);
+
+  const discussionResults: SerpWebResult[] =
+    activeTab === 'discussions'
+      ? webResults
+      : currentSerp?.discussions || cachedAll?.discussions || [];
+  const aiCitations: SearchSource[] =
+    currentSerp?.aiCitations && currentSerp.aiCitations.length > 0
+      ? currentSerp.aiCitations
+      : webResults.slice(0, 8).map((r) => ({ title: r.title, url: r.url, domain: r.siteName || r.domain }));
+  const webSearchQueries: string[] = currentSerp?.webSearchQueries || cachedAll?.webSearchQueries || [];
+  const hasMoreResults = cacheKey
+    ? hasMoreByKey[cacheKey] !== undefined
+      ? hasMoreByKey[cacheKey]
+      : Boolean(currentSerp?.hasMore)
+    : false;
+  const imageResults: SerpImageResult[] =
+    currentSerp?.images?.length ? currentSerp.images : activeTab === 'images' ? cachedAll?.images || [] : [];
+  const rawVideoResults: SerpVideoResult[] =
+    currentSerp?.videos?.length
+      ? currentSerp.videos
+      : activeTab === 'videos' || activeTab === 'shorts' || activeTab === 'web' || activeTab === 'news'
+      ? cachedAll?.videos || []
+      : [];
+  const videoResults: SerpVideoResult[] = React.useMemo(() => {
+    if (timeSort === 'all' && activeTab !== 'news') return rawVideoResults;
+    return rawVideoResults
+      .map((v, idx) => ({
+        v,
+        idx,
+        ts: parseClientRecencyTs(v.publishedDate, v.title, v.timestamp),
+      }))
+      .sort((a, b) => {
+        if (b.ts !== a.ts) return b.ts - a.ts;
+        return a.idx - b.idx;
+      })
+      .map((entry) => entry.v);
+  }, [rawVideoResults, timeSort, activeTab]);
   const relatedSearches: string[] = currentSerp?.relatedSearches || cachedAll?.relatedSearches || [];
 
   const getMediaRelatedQuery = useCallback(
@@ -1377,6 +2270,29 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     };
   }, [translateSerpAr, committedQuery, webResults, imageResults, videoResults, relatedSearches, aiText, translatedSerpMap]);
 
+  // Background prefetcher: silently warm top 3-4 result pages right after results render
+  const prefetchSignature = webResults
+    .slice(0, 4)
+    .map((r) => r.url)
+    .join('|');
+  useEffect(() => {
+    if (!committedQuery || !prefetchSignature || dataSaverEnabled) return;
+    const urls = prefetchSignature.split('|').filter(Boolean);
+    if (urls.length === 0) return;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      urls.forEach((u) => {
+        void prefetchHybridPageHtml(u, controller.signal, safeSearchOff);
+      });
+    }, 260);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [committedQuery, prefetchSignature, dataSaverEnabled, safeSearchOff]);
+
   // Surface colors matching screenshot (crisp white web SERP) with optional dark mode
   const bgPage = isLightTheme ? 'bg-white text-[#202124]' : 'bg-[#0b101d] text-slate-100';
   const bgHeader = isLightTheme ? 'bg-white border-[#dadce0]' : 'bg-[#0f172a] border-slate-800';
@@ -1405,6 +2321,36 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     const siteClass = classifySiteUrl(item.url, item.title);
     const displayTitle = trText(item.title);
     const displaySnippet = trText(item.snippet);
+    const ytId = extractYouTubeVideoId(item.url);
+    const isVideoItem = Boolean(
+      item.isVideo ||
+        ytId ||
+        /(?:vimeo\.com\/\d+|dailymotion\.com\/video|tiktok\.com\/@[^/]+\/video|twitch\.tv\/videos)/i.test(item.url)
+    );
+    const resolvedThumb =
+      item.thumbnail || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : undefined);
+    const pubDisplay = formatClientPublishedDate(item, effectiveLang);
+    const openVideoInApp = () => {
+      setOpenMenuUrl(null);
+      setActiveVideo({
+        title: item.title,
+        url: item.videoUrl || item.url,
+        domain: item.domain,
+        duration: item.videoDuration,
+        thumbnail: resolvedThumb,
+        channel: item.siteName || item.domain,
+        youtubeId: ytId || undefined,
+        publishedDate: pubDisplay || item.publishedDate || item.date,
+        timestamp: item.timestamp,
+      });
+    };
+    const handlePrimaryOpen = () => {
+      if (isVideoItem) {
+        openVideoInApp();
+      } else {
+        handleOpenLiveUrl(item.url, item.title);
+      }
+    };
     const guessFileName = (() => {
       const seg = item.url.split('/').pop()?.split('?')[0] || '';
       if (seg.includes('.')) return seg.slice(0, 64);
@@ -1419,8 +2365,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           isLightTheme ? 'hover:bg-[#f8f9fa]' : 'hover:bg-slate-900/50'
         }`}
       >
-        {/* Top Row: Favicon + Site Name + URL + 3-dot Menu */}
-        <div className="flex items-center justify-between gap-2 mb-1">
+        {/* Top Row: Favicon + Site Name + Engine + Published Date + 3-dot Menu */}
+        <div className="flex items-center justify-between gap-2 mb-1.5">
           <button
             type="button"
             onClick={() => handleOpenLiveUrl(item.url, item.title)}
@@ -1428,13 +2374,38 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           >
             <FaviconImg domain={item.domain} isLight={isLightTheme} />
             <div className="min-w-0 leading-tight">
-              <div
-                dir="auto"
-                className={`text-[13px] font-medium truncate ${
-                  isLightTheme ? 'text-[#202124]' : 'text-slate-200'
-                }`}
-              >
-                {item.siteName || item.domain}
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <span
+                  dir="auto"
+                  className={`text-[13px] font-medium truncate ${
+                    isLightTheme ? 'text-[#202124]' : 'text-slate-200'
+                  }`}
+                >
+                  {item.siteName || item.domain}
+                </span>
+                {item.engine && (
+                  <span
+                    className={`inline-flex items-center gap-1 shrink-0 text-[10.5px] font-semibold ${
+                      isLightTheme ? 'text-[#5f6368]' : 'text-slate-400'
+                    }`}
+                    title={getEngineDisplayLabel(item.engine, effectiveLang)}
+                  >
+                    <span aria-hidden="true">·</span>
+                    <EngineMonogramIcon engine={item.engine} className="w-3 h-3" />
+                    <span>{item.engineLabel || getEngineDisplayLabel(item.engine, effectiveLang)}</span>
+                  </span>
+                )}
+                {pubDisplay && (
+                  <span
+                    className={`inline-flex items-center gap-1 shrink-0 text-[11px] font-medium ${
+                      isLightTheme ? 'text-[#0b57d0]' : 'text-sky-400'
+                    }`}
+                  >
+                    <span aria-hidden="true">·</span>
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span>{pubDisplay}</span>
+                  </span>
+                )}
               </div>
               <div
                 className={`text-[11.5px] truncate font-mono ${alignCls} ${urlText}`}
@@ -1479,6 +2450,21 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />
                   <span>{t.openDirect}</span>
                 </button>
+                {onOpenUrlDirect && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenuUrl(null);
+                      onOpenUrlDirect(item.url, item.title);
+                    }}
+                    className={`w-full px-3 py-2 flex items-center gap-2 ${alignCls} ${
+                      isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-slate-800'
+                    }`}
+                  >
+                    <Maximize2 className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    <span>{effectiveLang === 'en' ? 'Open in Browser Tab' : 'فتح في تبويب متصفح'}</span>
+                  </button>
+                )}
                 {onSaveDownload && (
                   <button
                     type="button"
@@ -1523,34 +2509,35 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     <span>{t.summarizeAi}</span>
                   </button>
                 )}
-                <a
-                  href={item.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => setOpenMenuUrl(null)}
-                  className={`w-full px-3 py-2 flex items-center gap-2 ${alignCls} ${
-                    isLightTheme ? 'hover:bg-slate-100' : 'hover:bg-slate-800'
-                  }`}
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>{t.openExternal}</span>
-                </a>
               </div>
             )}
           </div>
         </div>
 
-        {/* Content Row (with optional thumbnail for books/articles) */}
+        {/* Content Row with Thumbnail / Video Preview & Publication Date */}
         <div className="flex items-start gap-3">
           <div className="flex-1 min-w-0">
             <button
               type="button"
-              onClick={() => handleOpenLiveUrl(item.url, item.title)}
+              onClick={handlePrimaryOpen}
               dir="auto"
-              className={`text-[18px] leading-snug font-medium block w-full text-start ${linkTitleCls}`}
+              className={`text-[17.5px] leading-snug font-medium block w-full text-start ${linkTitleCls}`}
             >
               {displayTitle}
             </button>
+
+            {pubDisplay && (
+              <div className={`mt-0.5 flex items-center gap-1.5 text-[11.5px] font-medium ${mutedText}`}>
+                <Clock className="w-3 h-3 text-sky-500 shrink-0" />
+                <span>{effectiveLang === 'en' ? `Published: ${pubDisplay}` : `تاريخ النشر: ${pubDisplay}`}</span>
+                {isVideoItem && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-rose-500 font-bold">▶ {effectiveLang === 'en' ? 'Video' : 'فيديو'}</span>
+                  </>
+                )}
+              </div>
+            )}
 
             {item.source === 'direct' && (
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -1595,48 +2582,34 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               dir="auto"
               className={`mt-1 text-[13.5px] leading-relaxed line-clamp-3 text-start ${mutedText}`}
             >
-              {item.date && (
-                <span className={isLightTheme ? 'text-[#5f6368] font-medium' : 'text-slate-300 font-medium'}>
-                  {item.date} —{' '}
-                </span>
-              )}
               {displaySnippet}
             </p>
 
-            {/* Real direct website actions: Live Preview + Open Full */}
+            {/* Real direct website / video actions: Instant In-App Viewer */}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setPreviewLoading(true);
-                  setPreviewSite({
-                    url: item.url,
-                    title: displayTitle || item.domain,
-                    domain: item.domain,
-                    reloadKey: Date.now(),
-                  });
-                }}
-                className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
-                  isLightTheme
-                    ? 'bg-[#f8f9fa] border-[#dadce0] text-[#202124] hover:bg-[#e8f0fe] hover:border-[#aecbfa] hover:text-[#1a73e8]'
-                    : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-sky-500/70 hover:text-sky-300'
-                }`}
-              >
-                <Eye className="w-3 h-3 shrink-0" />
-                <span>{effectiveLang === 'en' ? 'Live Preview' : 'معاينة مباشرة'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleOpenLiveUrl(item.url, item.title)}
-                className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
-                  isLightTheme
-                    ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
-                    : 'bg-sky-950/60 border-sky-700/60 text-sky-300 hover:bg-sky-900/60'
-                }`}
-              >
-                <Globe className="w-3 h-3 shrink-0" />
-                <span>{effectiveLang === 'en' ? 'Open Site' : 'فتح الموقع'}</span>
-              </button>
+              {isVideoItem ? (
+                <button
+                  type="button"
+                  onClick={openVideoInApp}
+                  className="px-2.5 py-1 rounded-full border bg-rose-600 hover:bg-rose-500 border-rose-500 text-white text-[11px] font-semibold flex items-center gap-1 transition shadow-xs"
+                >
+                  <Play className="w-3 h-3 fill-white shrink-0" />
+                  <span>{effectiveLang === 'en' ? 'Watch In-App' : 'تشغيل الفيديو فوراً'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleOpenLiveUrl(item.url, displayTitle || item.title)}
+                  className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 transition ${
+                    isLightTheme
+                      ? 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                      : 'bg-sky-950/60 border-sky-700/60 text-sky-300 hover:bg-sky-900/60'
+                  }`}
+                >
+                  <Eye className="w-3 h-3 shrink-0" />
+                  <span>{effectiveLang === 'en' ? 'Open Site' : 'عرض الموقع فوراً'}</span>
+                </button>
+              )}
               {fileCat && (
                 <button
                   type="button"
@@ -1668,23 +2641,23 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             </div>
           </div>
 
-          {item.thumbnail && (activeTab === 'books' || item.source === 'book') && (
-            <button
-              type="button"
-              onClick={() => handleOpenLiveUrl(item.url, item.title)}
-              className={`w-16 h-22 rounded-lg overflow-hidden shrink-0 border ${
-                isLightTheme ? 'border-slate-200 bg-slate-100' : 'border-slate-700 bg-[#090d16]'
-              }`}
-            >
-              <ProxyResilientImg
-                primaryUrl={item.thumbnail}
-                alt={item.title}
-                unlocked={manualUnlocked}
-                preferProxy={true}
-                className="w-full h-full object-cover opacity-100"
-              />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handlePrimaryOpen}
+            className="shrink-0 focus:outline-none hover:opacity-90 transition"
+            aria-label={displayTitle}
+          >
+            <ResultThumbnail
+              thumbnail={resolvedThumb}
+              domain={item.domain}
+              title={displayTitle || item.title}
+              isLightTheme={isLightTheme}
+              isVideo={isVideoItem}
+              videoDuration={item.videoDuration}
+              isBook={activeTab === 'books' || item.source === 'book'}
+              isArabic={effectiveLang !== 'en'}
+            />
+          </button>
         </div>
       </article>
     );
@@ -1770,98 +2743,33 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               <span className="text-[#EA4335]">e</span>
             </button>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              {/* Instant Arabic SERP Translation Toggle */}
-              <button
-                type="button"
-                onClick={handleToggleTranslateSerpAr}
-                title={t.translateSerpTooltip}
-                className={`px-2 py-1 rounded-full border text-[10.5px] font-bold flex items-center gap-1 transition whitespace-nowrap ${
-                  translateSerpAr
-                    ? 'bg-[#1a73e8] border-[#1a73e8] text-white shadow-sm'
-                    : isLightTheme
-                    ? 'bg-[#f1f3f4] border-[#dadce0] text-[#3c4043] hover:text-[#1f1f1f]'
-                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:text-white'
-                }`}
-              >
-                {isTranslatingSerp ? (
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                ) : (
-                  <Languages className="w-3 h-3 shrink-0" />
-                )}
-                <span>{translateSerpAr ? t.translateSerpActive : t.translateSerpBtn}</span>
-              </button>
-
-              {/* Manual Unrestricted Approval Toggle */}
-              <button
-                type="button"
-                onClick={() => handleToggleManualUnlock()}
-                title={t.unlockTooltip}
-                className={`px-2 py-1 rounded-full border text-[10.5px] font-bold flex items-center gap-1 transition whitespace-nowrap ${
-                  manualUnlocked
-                    ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
-                    : isLightTheme
-                    ? 'bg-[#f1f3f4] border-[#dadce0] text-[#5f6368] hover:text-[#1f1f1f]'
-                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-                }`}
-              >
-                {manualUnlocked ? (
-                  <Unlock className="w-3 h-3 shrink-0" />
-                ) : (
-                  <Lock className="w-3 h-3 shrink-0" />
-                )}
-                <span>{manualUnlocked ? t.unlockOn : t.unlockOff}</span>
-              </button>
-
-              {/* Real SafeSearch OFF Toggle */}
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => handleToggleSafeSearchOff()}
-                title={t.safeSearchTooltip}
-                className={`h-7 px-2.5 rounded-full border text-[10.5px] font-bold flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
+                className={`h-7 px-2 rounded-full border text-[10px] font-bold flex items-center gap-1 transition ${
                   safeSearchOff
-                    ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
+                    ? 'bg-amber-600 border-amber-500 text-white shadow-xs'
                     : isLightTheme
-                    ? 'bg-[#f1f3f4] border-[#dadce0] text-[#5f6368] hover:text-[#1f1f1f]'
-                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                    ? 'bg-[#f1f3f4] border-[#dadce0] text-[#5f6368]'
+                    : 'bg-slate-800 border-slate-700 text-slate-300'
                 }`}
+                title={t.safeSearchTooltip}
               >
-                {safeSearchOff ? (
-                  <ShieldOff className="w-3 h-3 shrink-0" />
-                ) : (
-                  <ShieldCheck className="w-3 h-3 shrink-0" />
-                )}
-                <span>{safeSearchOff ? t.safeSearchOffBtn : t.safeSearchOnBtn}</span>
+                <span>{safeSearchOff ? (effectiveLang === 'en' ? 'Unfiltered' : 'عدم الفلترة') : (effectiveLang === 'en' ? 'Standard' : 'قياسي')}</span>
               </button>
 
-              {/* Language Selector Pill (Auto | AR | EN) */}
-              <div
-                title={t.langToggleTitle}
-                className={`flex items-center rounded-full border p-0.5 text-[10.5px] font-bold ${
-                  isLightTheme ? 'bg-[#f1f3f4] border-[#dadce0]' : 'bg-slate-800 border-slate-700'
+              <button
+                type="button"
+                onClick={handleToggleTranslateSerpAr}
+                className={`px-2 py-1 rounded-full border text-[10px] font-bold flex items-center gap-1 transition ${
+                  translateSerpAr ? 'bg-[#1a73e8] text-white' : isLightTheme ? 'bg-[#f1f3f4] border-[#dadce0] text-[#3c4043]' : 'bg-slate-800 text-slate-200'
                 }`}
+                title="ترجمة فورية"
               >
-                {(['auto', 'ar', 'en'] as SearchLangMode[]).map((mode) => {
-                  const active = langMode === mode;
-                  const label = mode === 'auto' ? t.langAuto : mode === 'ar' ? t.langAr : t.langEn;
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => handleChangeLangMode(mode)}
-                      className={`px-2 py-0.5 rounded-full transition whitespace-nowrap ${
-                        active
-                          ? 'bg-[#1a73e8] text-white shadow-sm'
-                          : isLightTheme
-                          ? 'text-[#5f6368] hover:text-[#1f1f1f]'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
+                <Languages className="w-3 h-3 shrink-0" />
+                <span>{translateSerpAr ? 'عربي' : 'ترجمة'}</span>
+              </button>
 
               <button
                 type="button"
@@ -1871,7 +2779,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                 }`}
                 title={isLightTheme ? t.darkMode : t.lightMode}
               >
-                {isLightTheme ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+                {isLightTheme ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -1887,39 +2795,42 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                 <Search className="w-4 h-4" />
               </button>
 
-              <input
-                ref={searchInputRef}
+              <ImeSafeInput
+                inputRef={searchInputRef}
                 type="text"
                 value={queryInput}
+                onValueChange={(nextVal) => setQueryInput(nextVal)}
+                onPresenceChange={(hasText) => setHasDomSearchText(hasText)}
                 onCompositionStart={() => {
                   isComposingRef.current = true;
                 }}
-                onCompositionEnd={(e) => {
+                onCompositionEnd={() => {
                   isComposingRef.current = false;
-                  setQueryInput((e.currentTarget as HTMLInputElement).value);
                 }}
-                onChange={(e) => setQueryInput(e.target.value)}
                 onFocus={() => onInputFocusChange?.(true)}
                 onBlur={() => onInputFocusChange?.(false)}
                 placeholder={t.searchPlaceholder}
                 dir="auto"
+                lang="ar"
                 autoComplete="off"
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
                 enterKeyHint="search"
-                className={`flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] ${
+                className={`bidi-safe flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] ${
                   isLightTheme
                     ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
                     : 'text-slate-100 caret-sky-400 placeholder-slate-400'
                 }`}
               />
 
-              {queryInput && (
+              {(queryInput || hasDomSearchText) && (
                 <button
                   type="button"
                   onClick={() => {
                     isComposingRef.current = false;
+                    if (searchInputRef.current) searchInputRef.current.value = '';
+                    setHasDomSearchText(false);
                     setQueryInput('');
                     if (onClearDraft) onClearDraft();
                     else {
@@ -1980,8 +2891,41 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             </div>
           </form>
 
-          {/* Optional Direct Engine Gateway Bar (opens full live site inside WebCanvas iframe) */}
-          {showGatewayBar && onOpenUrlDirect && (
+          {/* Unified Multi-Engine Switcher Strip */}
+          <div
+            dir={serpDir}
+            className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
+            role="tablist"
+            aria-label={effectiveLang === 'en' ? 'Search Engines' : 'محركات البحث الموحدة'}
+          >
+            {UNIFIED_ENGINE_TABS.map((eng) => {
+              const active = selectedEngine === eng.id;
+              return (
+                <button
+                  key={eng.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => handleSelectEngine(eng.id)}
+                  className={`h-8 px-2.5 rounded-xl border text-[11.5px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition active:scale-95 ${
+                    active
+                      ? isLightTheme
+                        ? 'bg-[#e8f0fe] border-[#1a73e8] text-[#1a73e8] shadow-xs'
+                        : 'bg-sky-500/20 border-sky-400 text-sky-300 shadow-xs'
+                      : isLightTheme
+                      ? 'bg-[#f8f9fa] border-[#dadce0] text-[#3c4043] hover:bg-[#f1f3f4]'
+                      : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <EngineMonogramIcon engine={eng.id} className="w-3.5 h-3.5" />
+                  <span>{effectiveLang === 'en' ? eng.labelEn : eng.labelAr}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Optional Direct Engine Gateway Bar */}
+          {showGatewayBar && (
             <div
               className={`p-2.5 rounded-2xl border flex flex-wrap items-center gap-1.5 ${
                 isLightTheme ? 'bg-[#f8f9fa] border-[#dadce0]' : 'bg-slate-900 border-slate-800'
@@ -1996,7 +2940,20 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   type="button"
                   onClick={() => {
                     const q = queryInput.trim() || committedQuery;
-                    onOpenUrlDirect(eng.buildUrl(q), q ? `${eng.label}: ${q}` : eng.label);
+                    if (!eng.isOnion) {
+                      const mapped: SearchEngineId =
+                        eng.id === 'bing' ||
+                        eng.id === 'yandex' ||
+                        eng.id === 'wikipedia' ||
+                        eng.id === 'duckduckgo' ||
+                        eng.id === 'brave'
+                          ? eng.id
+                          : 'all';
+                      handleSelectEngine(mapped);
+                      setShowGatewayBar(false);
+                      return;
+                    }
+                    openInAppSiteViewer(eng.buildUrl(q), q ? `${eng.label}: ${q}` : eng.label, true);
                   }}
                   className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition inline-flex items-center gap-1 ${
                     eng.isOnion
@@ -2083,51 +3040,59 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
             <button
               type="button"
               onClick={() => handleToggleSafeSearchOff()}
-              className={`shrink-0 snap-start px-2 py-0.5 rounded-full border text-[10.5px] font-bold whitespace-nowrap transition ${
+              className={`shrink-0 snap-start px-2.5 py-0.5 rounded-full border text-[11px] font-extrabold whitespace-nowrap transition ${
                 safeSearchOff
-                  ? isLightTheme
-                    ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
-                    : 'bg-amber-950/60 border-amber-700/70 text-amber-300 hover:bg-amber-900/60'
+                  ? 'bg-amber-500 border-amber-400 text-slate-950 hover:bg-amber-400 shadow-sm'
                   : isLightTheme
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
                   : 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-900/60'
               }`}
               title={t.safeSearchTooltip}
             >
-              {safeSearchOff ? 'safe=off' : 'safe=active'}
+              {safeSearchOff
+                ? effectiveLang === 'en'
+                  ? 'Unfiltered: ON'
+                  : 'عدم الفلترة: مفعّل'
+                : effectiveLang === 'en'
+                ? 'Standard Mode'
+                : 'الوضع القياسي'}
             </button>
-
-            <span className="h-3.5 w-px bg-slate-500/30 shrink-0" aria-hidden="true" />
-
-            {/* Newest-First (الأحدث أولاً) quick sort chips */}
-            {(
-              [
-                { id: 'latest', ar: 'الأحدث أولاً', en: 'Newest' },
-                { id: 'day', ar: '24 ساعة', en: '24h' },
-                { id: 'week', ar: 'أسبوع', en: 'Week' },
-                { id: 'month', ar: 'شهر', en: 'Month' },
-                { id: 'all', ar: 'الكل', en: 'Any' },
-              ] as Array<{ id: TimeSortFilter; ar: string; en: string }>
-            ).map((opt) => {
-              const active = timeSort === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleChangeTimeSort(opt.id)}
-                  className={`px-2 py-0.5 mb-1 rounded-full border text-[10.5px] font-bold whitespace-nowrap transition shrink-0 ${
-                    active
-                      ? 'bg-sky-600 border-sky-500 text-white shadow-sm'
-                      : isLightTheme
-                      ? 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
-                      : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  {effectiveLang === 'en' ? opt.en : opt.ar}
-                </button>
-              );
-            })}
           </nav>
+
+          {/* Brave Goggles Re-ranking Bar */}
+          {committedQuery && (activeTab === 'all' || activeTab === 'web' || activeTab === 'news') && (
+            <div
+              dir={serpDir}
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1.5 px-0.5 border-t border-slate-500/15"
+            >
+              <span className={`text-[10.5px] font-bold shrink-0 px-1 ${mutedText}`}>
+                {effectiveLang === 'en' ? 'Goggles:' : 'العدسات:'}
+              </span>
+              {GOGGLES_CATALOG.filter((g) => enabledGoggles.includes(g.id) || g.id === 'all').map((g) => {
+                const isSelected = activeGoggle === g.id;
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setActiveGoggle(g.id)}
+                    title={effectiveLang === 'en' ? g.descEn : g.descAr}
+                    className={`px-2.5 py-0.5 rounded-md text-[10.5px] font-semibold whitespace-nowrap transition shrink-0 ${
+                      isSelected
+                        ? 'bg-orange-500 text-white shadow-sm'
+                        : isLightTheme
+                        ? 'bg-slate-100 text-slate-700 hover:bg-orange-50 hover:text-orange-700'
+                        : 'bg-slate-800/80 text-slate-300 hover:bg-orange-950/60 hover:text-orange-300'
+                    }`}
+                  >
+                    {effectiveLang === 'en' ? g.labelEn : g.labelAr}
+                  </button>
+                );
+              })}
+              <span className={`text-[10px] shrink-0 px-1.5 font-mono ${mutedText}`}>
+                {effectiveLang === 'en' ? `${webResults.length} results` : `${webResults.length} نتيجة`}
+              </span>
+            </div>
+          )}
         </div>
       </header>
       )}
@@ -2293,22 +3258,26 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     {effectiveLang === 'en' ? 'Search Gateways' : 'بوابات محركات البحث'}
                   </p>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {directEngines.filter((e) => !e.isOnion).map((eng) => (
+                    {UNIFIED_ENGINE_TABS.map((eng) => (
                       <button
                         key={eng.id}
                         type="button"
                         onClick={() => {
                           setShowAppsMenu(false);
-                          onOpenUrlDirect(eng.buildUrl(''), eng.label);
+                          handleSelectEngine(eng.id);
                         }}
                         className={`px-2.5 py-2 rounded-xl border text-[11.5px] font-semibold flex items-center gap-1.5 transition ${
-                          isLightTheme
+                          selectedEngine === eng.id
+                            ? isLightTheme
+                              ? 'bg-[#e8f0fe] border-[#1a73e8] text-[#1a73e8]'
+                              : 'bg-sky-900/50 border-sky-400 text-sky-300'
+                            : isLightTheme
                             ? 'bg-[#f8f9fa] border-[#e8eaed] hover:bg-[#e8f0fe] hover:border-[#d2e3fc] text-[#202124]'
                             : 'bg-slate-800 border-slate-700 hover:bg-slate-700 text-slate-100'
                         }`}
                       >
-                        <Globe className="w-3.5 h-3.5 text-[#1a73e8] shrink-0" />
-                        <span className="truncate">{eng.label}</span>
+                        <EngineMonogramIcon engine={eng.id} className="w-3.5 h-3.5" />
+                        <span className="truncate">{effectiveLang === 'en' ? eng.labelEn : eng.labelAr}</span>
                       </button>
                     ))}
                   </div>
@@ -2384,18 +3353,18 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   </button>
 
                   {/* IME-Safe Text Field */}
-                  <input
-                    ref={searchInputRef}
+                  <ImeSafeInput
+                    inputRef={searchInputRef}
                     type="text"
                     value={queryInput}
+                    onValueChange={(nextVal) => setQueryInput(nextVal)}
+                    onPresenceChange={(hasText) => setHasDomSearchText(hasText)}
                     onCompositionStart={() => {
                       isComposingRef.current = true;
                     }}
-                    onCompositionEnd={(e) => {
+                    onCompositionEnd={() => {
                       isComposingRef.current = false;
-                      setQueryInput((e.currentTarget as HTMLInputElement).value);
                     }}
-                    onChange={(e) => setQueryInput(e.target.value)}
                     onFocus={() => {
                       setIsSearchFocused(true);
                       onInputFocusChange?.(true);
@@ -2407,28 +3376,31 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     placeholder={
                       effectiveLang === 'en'
                         ? 'Search Google or type a URL'
-                        : 'ابحث في Google أو اكتب عنواناً...'
+                        : 'ابحث في ⁦Google⁩ أو اكتب عنواناً...'
                     }
                     dir="auto"
+                    lang="ar"
                     autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     enterKeyHint="search"
                     aria-label="ابحث في Google أو اكتب عنواناً"
-                    className={`flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] leading-normal ${
+                    className={`bidi-safe flex-1 min-w-0 bg-transparent outline-none opacity-100 text-[15px] leading-normal ${
                       isLightTheme
-                        ? 'text-[#111111] caret-[#1a73e8] placeholder-[#6B7280]'
-                        : 'text-slate-100 caret-sky-400 placeholder-slate-400'
+                        ? 'text-[#0F172A] caret-[#2563EB] placeholder-[#64748B]'
+                        : 'text-[#F8FAFC] caret-[#60A5FA] placeholder-[#94A3B8]'
                     }`}
                   />
 
                   {/* Clear Button (cleanly separated from RTL start text) */}
-                  {queryInput && (
+                  {(queryInput || hasDomSearchText) && (
                     <button
                       type="button"
                       onClick={() => {
                         isComposingRef.current = false;
+                        if (searchInputRef.current) searchInputRef.current.value = '';
+                        setHasDomSearchText(false);
                         setQueryInput('');
                         setHomeSuggestions([]);
                         if (onClearDraft) onClearDraft();
@@ -2528,7 +3500,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                       <span dir="auto" className="flex-1 text-sm font-semibold text-[#1a73e8] truncate">
                         {effectiveLang === 'en' ? `Open website: ${queryInput.trim()}` : `فتح الموقع مباشرة: ${queryInput.trim()}`}
                       </span>
-                      <ExternalLink className="w-3.5 h-3.5 text-[#1a73e8] shrink-0" />
+                      <ArrowUpLeft className="w-3.5 h-3.5 text-[#1a73e8] shrink-0" />
                     </button>
                   )}
                   {isLoadingHomeSuggestions && homeSuggestions.length === 0 ? (
@@ -2564,9 +3536,11 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                           onClick={() => {
                             isComposingRef.current = false;
                             setQueryInput(sug);
+                            setHasDomSearchText(Boolean(sug));
                             requestAnimationFrame(() => {
                               const el = searchInputRef.current;
                               if (el) {
+                                if (el.value !== sug) el.value = sug;
                                 el.focus();
                                 try {
                                   el.setSelectionRange(sug.length, sug.length);
@@ -2601,32 +3575,35 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                       : 'bg-[#0f172a] border-slate-700 text-slate-100'
                   }`}
                 >
-                  {onOpenUrlDirect && (
-                    <div className="space-y-1.5">
-                      <p className={`text-[11px] font-bold ${mutedText}`}>
-                        {effectiveLang === 'en' ? 'Direct Search Engines' : 'محركات البحث المباشرة'}
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {directEngines.filter((e) => !e.isOnion).map((eng) => (
-                          <button
-                            key={eng.id}
-                            type="button"
-                            onClick={() => {
-                              setShowPlusMenu(false);
-                              onOpenUrlDirect(eng.buildUrl(queryInput.trim()), eng.label);
-                            }}
-                            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold transition ${
-                              isLightTheme
-                                ? 'bg-[#f8f9fa] border-[#dadce0] text-[#202124] hover:bg-[#e8f0fe] hover:text-[#1a73e8]'
-                                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-sky-600 hover:text-white'
-                            }`}
-                          >
-                            {eng.label}
-                          </button>
-                        ))}
-                      </div>
+                  <div className="space-y-1.5">
+                    <p className={`text-[11px] font-bold ${mutedText}`}>
+                      {effectiveLang === 'en' ? 'Unified Search Engines' : 'محركات البحث الموحدة'}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {UNIFIED_ENGINE_TABS.map((eng) => (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          onClick={() => {
+                            setShowPlusMenu(false);
+                            handleSelectEngine(eng.id);
+                          }}
+                          className={`px-2.5 py-1 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 transition ${
+                            selectedEngine === eng.id
+                              ? isLightTheme
+                                ? 'bg-[#e8f0fe] border-[#1a73e8] text-[#1a73e8]'
+                                : 'bg-sky-900/50 border-sky-400 text-sky-300'
+                              : isLightTheme
+                              ? 'bg-[#f8f9fa] border-[#dadce0] text-[#202124] hover:bg-[#e8f0fe] hover:text-[#1a73e8]'
+                              : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-sky-600 hover:text-white'
+                          }`}
+                        >
+                          <EngineMonogramIcon engine={eng.id} className="w-3.5 h-3.5" />
+                          <span>{effectiveLang === 'en' ? eng.labelEn : eng.labelAr}</span>
+                        </button>
+                      ))}
                     </div>
-                  )}
+                  </div>
 
                   {searchHistory.length > 0 && (
                     <div className="space-y-1.5">
@@ -2664,6 +3641,39 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   )}
                 </div>
               )}
+            </div>
+
+            {/* Unified Multi-Engine Switcher Bar right under home search box */}
+            <div
+              dir={serpDir}
+              className="w-full mt-3.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1"
+              role="tablist"
+              aria-label={effectiveLang === 'en' ? 'Search Engines' : 'محركات البحث الموحدة'}
+            >
+              {UNIFIED_ENGINE_TABS.map((eng) => {
+                const active = selectedEngine === eng.id;
+                return (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => handleSelectEngine(eng.id)}
+                    className={`h-9 px-3 rounded-xl border text-[12px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition active:scale-95 ${
+                      active
+                        ? isLightTheme
+                          ? 'bg-[#e8f0fe] border-[#1a73e8] text-[#1a73e8] shadow-xs'
+                          : 'bg-sky-500/20 border-sky-400 text-sky-300 shadow-xs'
+                        : isLightTheme
+                        ? 'bg-[#f8f9fa] border-[#dadce0] text-[#3c4043] hover:bg-[#f1f3f4]'
+                        : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <EngineMonogramIcon engine={eng.id} className="w-3.5 h-3.5" />
+                    <span>{effectiveLang === 'en' ? eng.labelEn : eng.labelAr}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Subtle Voice / Vision notice */}
@@ -2741,8 +3751,9 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           </div>
         </div>
       ) : (
-      /* Scrollable Main Results Body (with scroll-aware top toolbar collapse) */
+      /* Scrollable Main Results Body (kept mounted underneath Full-Screen In-App Viewer for 0ms Back return) */
       <div
+        ref={resultsScrollRef}
         className="flex-1 overflow-y-auto"
         onScroll={(e) => {
           const st = e.currentTarget.scrollTop;
@@ -2759,26 +3770,13 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       >
         <div className="max-w-4xl mx-auto pb-12">
 
-          {/* Loading Skeleton */}
+          {/* Memoized Loading Skeleton (zero redundant re-renders) */}
           {loading && committedQuery && (
-            <div className="px-4 py-6 space-y-5 animate-pulse">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#4285F4]">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>
-                  {t.loadingText} &ldquo;{committedQuery}&rdquo;...
-                </span>
-              </div>
-              {[1, 2, 3].map((i) => (
-                <div key={i} className="space-y-2">
-                  <div className="flex items-center gap-2">
-                    <div className={`w-7 h-7 rounded-full ${isLightTheme ? 'bg-slate-200' : 'bg-slate-800'}`} />
-                    <div className={`h-3 w-36 rounded ${isLightTheme ? 'bg-slate-200' : 'bg-slate-800'}`} />
-                  </div>
-                  <div className={`h-4 w-3/4 rounded ${isLightTheme ? 'bg-slate-200' : 'bg-slate-800'}`} />
-                  <div className={`h-3 w-full rounded ${isLightTheme ? 'bg-slate-100' : 'bg-slate-800/60'}`} />
-                </div>
-              ))}
-            </div>
+            <SearchLoadingSkeleton
+              query={committedQuery}
+              loadingText={t.loadingText}
+              isLightTheme={isLightTheme}
+            />
           )}
 
           {/* Compact Error Banner */}
@@ -2791,22 +3789,13 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   <p className="text-[11px] opacity-85 truncate">{serpError}</p>
                 </div>
               </div>
-              {onOpenUrlDirect && (
+              {committedQuery && (
                 <button
                   type="button"
-                  onClick={() => {
-                    const hasAr = /[\u0600-\u06FF]/.test(committedQuery);
-                    const bingMkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
-                    const bingCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
-                    const bingSetLang = effectiveLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
-                    onOpenUrlDirect(
-                      `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`,
-                      `Bing: ${committedQuery}`
-                    );
-                  }}
-                  className="px-2.5 py-1 rounded-full bg-[#1a73e8] text-white text-[11px] font-semibold shrink-0 whitespace-nowrap"
+                  onClick={() => executeSearch(committedQuery, activeTab)}
+                  className="px-3 py-1 rounded-full bg-[#1a73e8] hover:bg-blue-700 text-white text-[11px] font-semibold shrink-0 whitespace-nowrap transition"
                 >
-                  {effectiveLang === 'en' ? 'Open Bing' : 'فتح عبر Bing'}
+                  {effectiveLang === 'en' ? 'Retry' : 'إعادة المحاولة'}
                 </button>
               )}
             </div>
@@ -2815,6 +3804,53 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
           {/* === RESULTS BODY === */}
           {!loading && committedQuery && !serpError && (
             <>
+              {/* Dedicated Quick Sort Filter Bar above Results */}
+              {activeTab !== 'images' && (
+                <div
+                  dir={serpDir}
+                  className={`px-3 sm:px-4 py-2 border-b flex items-center justify-between gap-2 overflow-x-auto no-scrollbar ${dividerCls} ${
+                    isLightTheme ? 'bg-[#f8f9fa]' : 'bg-[#0f172a]/70'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(
+                      [
+                        { id: 'latest', ar: 'الأحدث أولاً', en: 'Latest First' },
+                        { id: 'all', ar: 'الأكثر صلة', en: 'Most Relevant' },
+                        { id: 'day', ar: 'آخر 24 ساعة', en: 'Last 24h' },
+                        { id: 'week', ar: 'هذا الأسبوع', en: 'This Week' },
+                      ] as Array<{ id: TimeSortFilter; ar: string; en: string }>
+                    ).map((opt) => {
+                      const active = timeSort === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleChangeTimeSort(opt.id)}
+                          className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition active:scale-95 ${
+                            active
+                              ? isLightTheme
+                                ? 'bg-[#1a73e8] border-[#1a73e8] text-white shadow-xs'
+                                : 'bg-sky-600 border-sky-500 text-white shadow-xs'
+                              : isLightTheme
+                              ? 'bg-white border-[#dadce0] text-[#3c4043] hover:bg-[#e8f0fe]'
+                              : 'bg-slate-800/90 border-slate-700 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {opt.id === 'latest' && <Clock className="w-3.5 h-3.5 shrink-0" />}
+                          <span>{effectiveLang === 'en' ? opt.en : opt.ar}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className={`text-[11px] font-medium whitespace-nowrap shrink-0 ${mutedText}`}>
+                    {effectiveLang === 'en'
+                      ? `${webResults.length} results`
+                      : `${webResults.length} نتيجة${timeSort !== 'all' ? ' · الأحدث أولاً' : ''}`}
+                  </span>
+                </div>
+              )}
+
               {/* 1. IMAGES TAB */}
               {activeTab === 'images' && (
                 <div className="px-3 py-3 space-y-5">
@@ -2948,7 +3984,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                             <Globe className="w-4 h-4 text-emerald-400" />
                             <span>{effectiveLang === 'en' ? 'Related Pages & Sites' : 'مواقع وصفحات ذات صلة'}</span>
                           </h3>
-                          {webResults.slice(0, 6).map(renderResultCard)}
+                          {webResults.map(renderResultCard)}
                         </div>
                       )}
                     </section>
@@ -3025,7 +4061,16 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                               </button>
                               <div className={`mt-1.5 flex items-center justify-between gap-2 text-[11.5px] ${mutedText}`}>
                                 <div className="min-w-0 space-y-0.5">
-                                  {vid.channel && <p dir="auto" className="truncate font-medium">{vid.channel}</p>}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {vid.channel && <p dir="auto" className="truncate font-medium">{vid.channel}</p>}
+                                    {(vid.publishedDate || vid.timestamp) && (
+                                      <span className="inline-flex items-center gap-1 shrink-0 text-[10.5px] text-sky-500 font-medium">
+                                        <span aria-hidden="true">·</span>
+                                        <Clock className="w-3 h-3 shrink-0" />
+                                        <span>{formatClientPublishedDate({ publishedDate: vid.publishedDate, timestamp: vid.timestamp, snippet: vid.title }, effectiveLang)}</span>
+                                      </span>
+                                    )}
+                                  </div>
                                   <p className={`truncate ${alignCls}`} dir="ltr">
                                     {vid.domain}
                                   </p>
@@ -3139,8 +4184,13 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-[14px] font-bold">
-                        <Sparkles className="w-4 h-4 text-[#4285F4]" />
+                        <Sparkles className={`w-4 h-4 text-[#4285F4] ${isStreamingAi ? 'animate-pulse' : ''}`} />
                         <span>{t.aiModeTitle}</span>
+                        {isStreamingAi && (
+                          <span className="text-[11px] font-normal text-sky-400">
+                            {effectiveLang === 'en' ? 'Streaming...' : 'جارٍ البث المباشر...'}
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         {onTranslate && aiText && (
@@ -3171,15 +4221,70 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
 
                   {webResults.length > 0 && (
                     <div className="space-y-1">
-                      <h3 className={`text-xs font-bold px-1 ${mutedText}`}>{t.sourcesUsed}</h3>
-                      {webResults.slice(0, 6).map(renderResultCard)}
+                      <h3 className={`text-xs font-bold px-1 ${mutedText}`}>{t.sourcesUsed} ({webResults.length})</h3>
+                      {webResults.map(renderResultCard)}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 3B. DISCUSSIONS TAB (Reddit, Hacker News & Forums) */}
+              {activeTab === 'discussions' && (
+                <div className="px-3 py-3 space-y-2.5">
+                  <div className={`flex items-center justify-between px-1 text-xs font-semibold ${mutedText}`}>
+                    <span className="flex items-center gap-1.5">
+                      <MessageSquare className="w-4 h-4 text-orange-500" />
+                      {effectiveLang === 'en' ? 'Community Discussions & Opinions' : 'مناقشات وآراء المستخدمين (Reddit & Forums)'}
+                    </span>
+                    <span className="font-mono">{discussionResults.length}</span>
+                  </div>
+                  {discussionResults.length === 0 ? (
+                    <div className={`p-8 text-center text-sm space-y-2 ${mutedText}`}>
+                      <MessageSquare className="w-8 h-8 mx-auto opacity-50" />
+                      <p>{effectiveLang === 'en' ? 'No forum threads found yet for this query.' : 'لم يتم العثور على مناقشات مطابقة حالياً.'}</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {discussionResults.map((d, idx) => (
+                        <article
+                          key={`${d.url}-${idx}`}
+                          onClick={() => handleOpenLiveUrl(d.url, d.title)}
+                          className={`p-3.5 rounded-xl border cursor-pointer transition hover:border-orange-500/60 ${bgCard}`}
+                        >
+                          <div className={`flex items-center gap-2 text-[11.5px] mb-1 ${mutedText}`}>
+                            <span className="font-bold text-orange-500">{d.siteName || d.domain}</span>
+                            {d.author && <span>· {d.author}</span>}
+                            {typeof d.points === 'number' && <span>· ▲ {d.points}</span>}
+                            {typeof d.commentsCount === 'number' && <span>· {d.commentsCount} {effectiveLang === 'en' ? 'comments' : 'تعليق'}</span>}
+                          </div>
+                          <h3 dir="auto" className={`text-[15px] font-semibold leading-snug mb-1 ${linkTitleCls}`}>
+                            {trText(d.title)}
+                          </h3>
+                          <p dir="auto" className={`text-[12.5px] leading-relaxed line-clamp-3 ${mutedText}`}>
+                            {trText(d.snippet)}
+                          </p>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                  {hasMoreResults && (
+                    <div className="pt-3 flex justify-center">
+                      <button
+                        type="button"
+                        disabled={isLoadingMore}
+                        onClick={handleLoadMoreResults}
+                        className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-2 shadow-sm transition"
+                      >
+                        {isLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>{effectiveLang === 'en' ? 'Load more discussions' : 'عرض المزيد من المناقشات'}</span>
+                      </button>
                     </div>
                   )}
                 </div>
               )}
 
               {/* 4. ALL / NEWS / WEB / BOOKS / FINANCE TABS */}
-              {activeTab !== 'images' && activeTab !== 'videos' && activeTab !== 'shorts' && activeTab !== 'ai' && (
+              {activeTab !== 'images' && activeTab !== 'videos' && activeTab !== 'shorts' && activeTab !== 'ai' && activeTab !== 'discussions' && (
                 <div>
                   {/* Tab Context Banner for News / Finance / Books */}
                   {(activeTab === 'news' || activeTab === 'finance' || activeTab === 'books') && (
@@ -3195,8 +4300,185 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     </div>
                   )}
 
-                  {/* First Result Card (exact screenshot order: primary result on top) */}
-                  {webResults.length > 0 && renderResultCard(webResults[0], 0)}
+                  {/* Top Brave-Style "Answer with AI" Box with Multi-Source Citations */}
+                  {activeTab === 'all' && aiText && (
+                    <section
+                      className={`px-4 py-4 border-b ${dividerCls} ${
+                        isLightTheme
+                          ? 'bg-gradient-to-b from-[#fff8f3] to-white'
+                          : 'bg-gradient-to-b from-sky-950/30 to-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <Sparkles className={`w-4 h-4 text-orange-500 ${isStreamingAi ? 'animate-pulse' : ''}`} />
+                          <h2 className={`text-[14.5px] font-bold ${isLightTheme ? 'text-[#202124]' : 'text-slate-100'}`}>
+                            {effectiveLang === 'en' ? 'Answer with AI' : 'ملخص الذكاء الاصطناعي الفوري (Answer with AI)'}
+                          </h2>
+                          {isStreamingAi && (
+                            <span className="text-[11px] font-normal text-sky-400">
+                              {effectiveLang === 'en' ? 'Streaming...' : 'بث مباشر...'}
+                            </span>
+                          )}
+                        </div>
+                        {onTranslate && (
+                          <button
+                            type="button"
+                            onClick={() => onTranslate(aiText)}
+                            className={`text-[11px] flex items-center gap-1 ${mutedText} hover:underline`}
+                          >
+                            <Languages className="w-3 h-3" />
+                            <span>{t.translate}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className={`relative ${overviewExpanded ? '' : 'max-h-[195px] overflow-hidden'}`}>
+                        {renderOverviewMarkdown(
+                          translateSerpAr ? translatedSerpMap[aiText.slice(0, 1400).trim()] || aiText : aiText,
+                          isLightTheme,
+                          translateSerpAr ? 'rtl' : serpDir
+                        )}
+                        {!overviewExpanded && (
+                          <div
+                            className={`absolute inset-x-0 bottom-0 h-14 pointer-events-none ${
+                              isLightTheme
+                                ? 'bg-gradient-to-t from-white via-white/85 to-transparent'
+                                : 'bg-gradient-to-t from-[#0b101d] via-[#0b101d]/85 to-transparent'
+                            }`}
+                          />
+                        )}
+                      </div>
+
+                      {aiCitations.length > 0 && (
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                          {aiCitations.slice(0, 6).map((src, cIdx) => (
+                            <button
+                              key={`${src.url}-${cIdx}`}
+                              type="button"
+                              onClick={() => handleOpenLiveUrl(src.url, src.title)}
+                              className={`px-2 py-1 rounded-lg border text-[10.5px] font-medium inline-flex items-center gap-1 max-w-[180px] truncate transition ${
+                                isLightTheme
+                                  ? 'bg-white border-slate-200 text-slate-700 hover:border-orange-400'
+                                  : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-orange-500/60'
+                              }`}
+                            >
+                              <span className="font-mono text-orange-500 font-bold">[{cIdx + 1}]</span>
+                              <span className="truncate">{src.domain || src.title}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {webSearchQueries.length > 0 && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                          <span className={mutedText}>{effectiveLang === 'en' ? 'Queries:' : 'استعلامات البحث:'}</span>
+                          {webSearchQueries.map((wq, qi) => (
+                            <button
+                              key={`${wq}-${qi}`}
+                              type="button"
+                              onClick={() => executeSearch(wq, 'all')}
+                              className="text-sky-500 hover:underline"
+                            >
+                              {wq}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setOverviewExpanded((v) => !v)}
+                        className={`mt-3 w-full py-2 rounded-xl border text-[12.5px] font-semibold flex items-center justify-center gap-1.5 transition ${
+                          isLightTheme
+                            ? 'bg-white border-orange-200 text-slate-800 hover:bg-orange-50'
+                            : 'bg-slate-900 border-sky-700/60 text-slate-100 hover:bg-slate-800'
+                        }`}
+                      >
+                        <span>{overviewExpanded ? t.showLess : t.showMore}</span>
+                        {overviewExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      </button>
+                    </section>
+                  )}
+
+                  {/* First 2 Web Results */}
+                  {webResults.slice(0, 2).map((item, idx) => renderResultCard(item, idx))}
+
+                  {/* Chronological Related Videos Carousel on All / Web / News */}
+                  {(activeTab === 'all' || activeTab === 'web' || activeTab === 'news') && videoResults.length > 0 && (
+                    <section className={`py-3.5 px-4 border-b ${dividerCls} space-y-2.5`}>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-[15.5px] font-bold flex items-center gap-1.5">
+                          <Video className="w-4 h-4 text-rose-500" />
+                          <span>
+                            {effectiveLang === 'en'
+                              ? 'Related Videos · Latest First'
+                              : 'فيديوهات ذات صلة · الأحدث أولاً'}
+                          </span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectTab('videos')}
+                          className="text-xs font-semibold text-[#1a73e8] hover:underline"
+                        >
+                          {t.viewAll}
+                        </button>
+                      </div>
+                      <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                        {videoResults.slice(0, 12).map((vid, idx) => {
+                          const vidDateLabel = formatClientPublishedDate(
+                            { publishedDate: vid.publishedDate, timestamp: vid.timestamp, snippet: vid.title },
+                            effectiveLang
+                          );
+                          return (
+                            <button
+                              key={`${vid.url}-${idx}`}
+                              type="button"
+                              onClick={() => setActiveVideo(vid)}
+                              className={`w-48 rounded-xl overflow-hidden shrink-0 border transition hover:border-sky-500/70 flex flex-col ${alignCls} ${bgCard}`}
+                            >
+                              <div className="relative aspect-video w-full bg-[#090d16]">
+                                {vid.thumbnail && (
+                                  <ProxyResilientImg
+                                    primaryUrl={vid.thumbnail}
+                                    alt={vid.title}
+                                    unlocked={true}
+                                    preferProxy={true}
+                                    isVideo={true}
+                                    className="w-full h-full object-cover object-top opacity-100"
+                                  />
+                                )}
+                                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                  <div className="w-9 h-9 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center shadow-lg">
+                                    <Play className="w-3.5 h-3.5 fill-white ms-0.5" />
+                                  </div>
+                                </div>
+                                <span className="absolute top-1.5 start-1.5 px-1.5 py-0.5 rounded bg-rose-600/95 text-white text-[9.5px] font-bold leading-none">
+                                  ▶ {effectiveLang === 'en' ? 'Video' : 'فيديو'}
+                                </span>
+                                {vid.duration && (
+                                  <span className="absolute bottom-1 end-1 px-1.5 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono">
+                                    {vid.duration}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="p-2 flex-1 flex flex-col justify-between gap-1 w-full">
+                                <p dir="auto" className="text-[12px] font-semibold line-clamp-2 leading-snug">
+                                  {trText(vid.title)}
+                                </p>
+                                <div className={`flex items-center justify-between gap-1.5 text-[10.5px] ${mutedText}`}>
+                                  <span className="truncate">{vid.channel || vid.domain}</span>
+                                  {vidDateLabel && (
+                                    <span className="shrink-0 text-sky-500 font-medium">{vidDateLabel}</span>
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
 
                   {/* Related Searches Block */}
                   {activeTab === 'all' && relatedSearches.length > 0 && (
@@ -3239,71 +4521,38 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     </section>
                   )}
 
-                  {/* AI Overview Card */}
-                  {activeTab === 'all' && aiText && (
-                    <section
-                      className={`px-4 py-4 border-b ${dividerCls} ${
-                        isLightTheme
-                          ? 'bg-gradient-to-b from-[#fafbff] to-white'
-                          : 'bg-gradient-to-b from-sky-950/20 to-transparent'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <Sparkles className="w-4 h-4 text-[#4285F4]" />
-                          <h2
-                            className={`text-[14.5px] font-semibold ${
-                              isLightTheme ? 'text-[#202124]' : 'text-slate-100'
-                            }`}
-                          >
-                            {t.aiOverviewTitle}
-                          </h2>
-                        </div>
-                        {onTranslate && (
+                  {/* Inline Discussions Preview on 'all' */}
+                  {activeTab === 'all' && discussionResults.length > 0 && (
+                    <section className={`py-3.5 px-4 border-b ${dividerCls} space-y-2`}>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-[15px] font-bold flex items-center gap-1.5">
+                          <MessageSquare className="w-4 h-4 text-orange-500" />
+                          <span>{effectiveLang === 'en' ? 'Discussions' : 'المناقشات وآراء المستخدمين'}</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectTab('discussions')}
+                          className="text-xs font-semibold text-orange-500 hover:underline"
+                        >
+                          {t.viewAll}
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {discussionResults.slice(0, 3).map((d, idx) => (
                           <button
+                            key={`disc-prev-${d.url}-${idx}`}
                             type="button"
-                            onClick={() => onTranslate(aiText)}
-                            className={`text-[11px] flex items-center gap-1 ${mutedText} hover:underline`}
+                            onClick={() => handleOpenLiveUrl(d.url, d.title)}
+                            className={`w-full p-2.5 rounded-xl border transition hover:border-orange-500/60 ${alignCls} ${bgCard}`}
                           >
-                            <Languages className="w-3 h-3" />
-                            <span>{t.translate}</span>
+                            <div className={`text-[11px] font-semibold mb-0.5 ${mutedText}`}>
+                              <span className="text-orange-500">{d.siteName || d.domain}</span>
+                              {typeof d.commentsCount === 'number' && <span> · {d.commentsCount} {effectiveLang === 'en' ? 'comments' : 'تعليق'}</span>}
+                            </div>
+                            <p dir="auto" className="text-[13px] font-semibold line-clamp-1">{trText(d.title)}</p>
                           </button>
-                        )}
+                        ))}
                       </div>
-
-                      <div className={`relative ${overviewExpanded ? '' : 'max-h-[210px] overflow-hidden'}`}>
-                        {renderOverviewMarkdown(
-                          translateSerpAr ? translatedSerpMap[aiText.slice(0, 1400).trim()] || aiText : aiText,
-                          isLightTheme,
-                          translateSerpAr ? 'rtl' : serpDir
-                        )}
-                        {!overviewExpanded && (
-                          <div
-                            className={`absolute inset-x-0 bottom-0 h-16 pointer-events-none ${
-                              isLightTheme
-                                ? 'bg-gradient-to-t from-white via-white/85 to-transparent'
-                                : 'bg-gradient-to-t from-[#0b101d] via-[#0b101d]/85 to-transparent'
-                            }`}
-                          />
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setOverviewExpanded((v) => !v)}
-                        className={`mt-3 w-full py-2.5 rounded-full border text-[13.5px] font-medium flex items-center justify-center gap-1.5 transition ${
-                          isLightTheme
-                            ? 'bg-white border-[#c2d4f8] text-[#1f1f1f] hover:bg-[#f0f4ff]'
-                            : 'bg-slate-900 border-sky-700/60 text-slate-100 hover:bg-slate-800'
-                        }`}
-                      >
-                        <span>{overviewExpanded ? t.showLess : t.showMore}</span>
-                        {overviewExpanded ? (
-                          <ChevronUp className="w-4 h-4" />
-                        ) : (
-                          <ChevronDown className="w-4 h-4" />
-                        )}
-                      </button>
                     </section>
                   )}
 
@@ -3350,64 +4599,35 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                     </section>
                   )}
 
-                  {/* Inline Videos Preview on 'all' */}
-                  {activeTab === 'all' && videoResults.length > 0 && (
-                    <section className={`py-3.5 px-4 border-b ${dividerCls} space-y-2.5`}>
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-[16px] font-medium flex items-center gap-1.5">
-                          <Video className="w-4 h-4 text-sky-400" />
-                          <span>{t.videosTitle}</span>
-                        </h3>
-                        <button
-                          type="button"
-                          onClick={() => handleSelectTab('videos')}
-                          className="text-xs font-semibold text-[#1a73e8] hover:underline"
-                        >
-                          {t.viewAll}
-                        </button>
-                      </div>
-                      <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
-                        {videoResults.slice(0, 10).map((vid, idx) => (
-                          <button
-                            key={`${vid.url}-${idx}`}
-                            type="button"
-                            onClick={() => setActiveVideo(vid)}
-                            className={`w-48 rounded-xl overflow-hidden shrink-0 border transition hover:border-sky-500/70 ${alignCls} ${bgCard}`}
-                          >
-                            <div className="relative aspect-video bg-[#090d16]">
-                              {vid.thumbnail && (
-                                <ProxyResilientImg
-                                  primaryUrl={vid.thumbnail}
-                                  alt={vid.title}
-                                  unlocked={true}
-                                  preferProxy={true}
-                                  className="w-full h-full object-cover object-top opacity-100"
-                                />
-                              )}
-                              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                <div className="w-9 h-9 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center shadow-lg">
-                                  <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
-                                </div>
-                              </div>
-                              {vid.duration && (
-                                <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-black/85 text-white text-[10px] font-mono">
-                                  {vid.duration}
-                                </span>
-                              )}
-                            </div>
-                            <div className="p-2">
-                              <p dir="auto" className="text-[12px] font-medium line-clamp-2 leading-snug">
-                                {trText(vid.title)}
-                              </p>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </section>
-                  )}
+                  {/* Remaining Web Results (ALL retrieved results displayed) */}
+                  {webResults.slice(2).map((item, idx) => renderResultCard(item, idx + 2))}
 
-                  {/* Remaining Web Results */}
-                  {webResults.slice(1).map((item, idx) => renderResultCard(item, idx + 1))}
+                  {/* Pagination: Load More Results Button */}
+                  {webResults.length > 0 && hasMoreResults && (
+                    <div className="py-5 px-4 flex justify-center">
+                      <button
+                        type="button"
+                        disabled={isLoadingMore}
+                        onClick={handleLoadMoreResults}
+                        className={`px-6 py-2.5 rounded-xl border text-sm font-bold inline-flex items-center gap-2 transition shadow-sm disabled:opacity-60 ${
+                          isLightTheme
+                            ? 'bg-white border-sky-300 text-sky-700 hover:bg-sky-50'
+                            : 'bg-slate-900 border-sky-500/60 text-sky-300 hover:bg-sky-950/60'
+                        }`}
+                      >
+                        {isLoadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                        <span>
+                          {isLoadingMore
+                            ? effectiveLang === 'en'
+                              ? 'Loading more results...'
+                              : 'جارٍ تحميل المزيد من النتائج...'
+                            : effectiveLang === 'en'
+                            ? 'Load more results'
+                            : 'عرض المزيد من النتائج'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
 
                   {webResults.length === 0 && (
                     <div className={`p-8 text-center text-sm space-y-3 ${mutedText}`}>
@@ -3435,17 +4655,13 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                           )}
                           <button
                             type="button"
-                            onClick={() => {
-                              const hasAr = /[\u0600-\u06FF]/.test(committedQuery);
-                              const bingMkt = effectiveLang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
-                              const bingCc = effectiveLang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
-                              const bingSetLang = effectiveLang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
-                              onOpenUrlDirect(
-                                `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`,
-                                `Bing: ${committedQuery}`
-                              );
-                            }}
-                            className="px-4 py-2 rounded-full bg-[#1a73e8] text-white text-xs font-semibold"
+                            onClick={() =>
+                              handleOpenLiveUrl(
+                                `https://www.bing.com/search?q=${encodeURIComponent(committedQuery)}`,
+                                committedQuery
+                              )
+                            }
+                            className="px-4 py-2 rounded-full bg-[#1a73e8] hover:bg-blue-700 text-white text-xs font-semibold inline-block transition"
                           >
                             {t.openFullGateway}
                           </button>
@@ -3643,13 +4859,20 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
               <div className="flex-1 overflow-y-auto min-h-0">
                 <div className="aspect-video bg-black max-h-[58vh] w-full mx-auto">
                   {activeVideo.youtubeId ? (
-                    <iframe
-                      src={`https://www.youtube.com/embed/${encodeURIComponent(activeVideo.youtubeId)}?autoplay=1&rel=0`}
-                      title={activeVideo.title}
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                      allowFullScreen
-                      className="w-full h-full border-0"
-                    />
+                    <div className="relative w-full h-full bg-black flex items-center justify-center">
+                      <iframe
+                        src={`https://www.youtube.com/embed/${encodeURIComponent(activeVideo.youtubeId)}?playsinline=1&rel=0&modestbranding=1&autoplay=1`}
+                        title={activeVideo.title}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                        allowFullScreen
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        className="w-full h-full border-0"
+                      />
+                      <div className="absolute top-2 start-2 pointer-events-none flex items-center gap-1.5 px-2 py-1 rounded bg-black/75 text-white text-[10px] font-medium">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                        <span>YouTube Secure Player</span>
+                      </div>
+                    </div>
                   ) : /vimeo\.com\/(?:video\/)?(\d+)/i.test(activeVideo.url) ? (
                     <iframe
                       src={`https://player.vimeo.com/video/${activeVideo.url.match(/vimeo\.com\/(?:video\/)?(\d+)/i)?.[1]}?autoplay=1`}
@@ -3885,15 +5108,6 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                       <span>{t.downloadMedia}</span>
                     </button>
                   )}
-                  <a
-                    href={activeImage.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>{t.externalShort}</span>
-                  </a>
                 </div>
 
                 {/* Similar Images Grid */}
@@ -3950,113 +5164,250 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         );
       })()}
 
-      {/* Real Live Website Preview Sheet */}
-      {previewSite && (
+      {/* Full-Screen In-App Site Viewer (Minimal Floating Top Bar + 0ms Back Scroll Restoration) */}
+      {inAppViewer && (
         <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex flex-col justify-end sm:justify-center sm:p-4"
-          onClick={() => setPreviewSite(null)}
+          dir={serpDir}
+          className={`fixed inset-0 z-50 flex flex-col ${
+            isLightTheme ? 'bg-white text-[#111111]' : 'bg-[#0b101d] text-slate-100'
+          }`}
         >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            dir={serpDir}
-            className={`w-full h-[88vh] sm:h-[85vh] sm:max-w-4xl sm:mx-auto rounded-t-2xl sm:rounded-2xl overflow-hidden flex flex-col border shadow-2xl ${
+          {/* Minimal Floating Top Bar: ONLY Quick Back to Results, Domain Name, and Refresh */}
+          <header
+            className={`relative shrink-0 h-12 px-2.5 flex items-center justify-between gap-2 border-b shadow-sm ${
               isLightTheme
-                ? 'bg-white border-slate-200 text-[#111111]'
-                : 'bg-[#0b101d] border-slate-700 text-slate-100'
-            }`}
+                ? 'bg-white/95 border-slate-200 text-[#111111]'
+                : 'bg-[#0f172a]/95 border-slate-800 text-slate-100'
+            } backdrop-blur-md`}
           >
-            {/* Preview Top Chrome */}
-            <div
-              className={`shrink-0 px-3 py-2 border-b flex items-center gap-2 ${
-                isLightTheme ? 'bg-[#f8f9fa] border-slate-200' : 'bg-[#0f172a] border-slate-800'
+            <button
+              type="button"
+              onClick={closeInAppViewer}
+              className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition active:scale-95 ${
+                isLightTheme
+                  ? 'bg-[#f8f9fa] border-slate-200 text-[#111111] hover:bg-slate-100'
+                  : 'bg-slate-800 border-slate-700 text-slate-100 hover:bg-slate-700'
               }`}
+              title={effectiveLang === 'en' ? 'Back to results' : 'العودة للنتائج'}
             >
-              <FaviconImg domain={previewSite.domain || ''} isLight={isLightTheme} />
-              <div className="flex-1 min-w-0">
-                <p dir="auto" className="text-xs font-bold truncate">
-                  {previewSite.title}
-                </p>
-                <p dir="ltr" className={`text-[10.5px] font-mono truncate ${mutedText}`}>
-                  {previewSite.url}
-                </p>
-              </div>
-              {previewLoading && (
-                <Loader2 className="w-4 h-4 animate-spin text-sky-500 shrink-0" />
+              {effectiveLang === 'en' ? (
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+              ) : (
+                <ArrowRight className="w-4 h-4 shrink-0" />
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setPreviewLoading(true);
-                  setPreviewSite((prev) => (prev ? { ...prev, reloadKey: Date.now() } : null));
-                }}
-                title={effectiveLang === 'en' ? 'Reload' : 'تحديث'}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
-                  isLightTheme
-                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+              <span>{effectiveLang === 'en' ? 'Results' : 'النتائج'}</span>
+            </button>
+
+            <div className="flex-1 min-w-0 flex items-center justify-center px-2">
+              <span
+                dir="ltr"
+                className={`text-[13px] font-semibold truncate font-mono ${
+                  isLightTheme ? 'text-[#202124]' : 'text-slate-200'
                 }`}
               >
-                <RotateCw className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = previewSite;
-                  setPreviewSite(null);
-                  handleOpenLiveUrl(target.url, target.title);
-                }}
-                className="px-2.5 py-1.5 rounded-lg bg-[#1a73e8] hover:bg-blue-600 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">
-                  {effectiveLang === 'en' ? 'Full Screen' : 'فتح كامل'}
-                </span>
-              </button>
-              <a
-                href={previewSite.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={effectiveLang === 'en' ? 'External' : 'فتح خارجي'}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
-                  isLightTheme
-                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
-                }`}
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-              <button
-                type="button"
-                onClick={() => setPreviewSite(null)}
-                title={effectiveLang === 'en' ? 'Close' : 'إغلاق'}
-                className={`p-1.5 rounded-lg border shrink-0 transition ${
-                  isLightTheme
-                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-rose-50 hover:text-rose-600'
-                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-rose-950/60 hover:text-rose-300'
-                }`}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+                {inAppViewer.domain}
+              </span>
             </div>
 
-            {/* Live Proxied Website Frame */}
-            <div className="relative flex-1 min-h-0 bg-white">
+            <button
+              type="button"
+              onClick={() => openInAppSiteViewer(inAppViewer.url, inAppViewer.title, false)}
+              className={`h-9 w-9 rounded-xl border inline-flex items-center justify-center shrink-0 transition active:scale-95 ${
+                isLightTheme
+                  ? 'bg-[#f8f9fa] border-slate-200 text-[#111111] hover:bg-slate-100'
+                  : 'bg-slate-800 border-slate-700 text-slate-100 hover:bg-slate-700'
+              }`}
+              title={effectiveLang === 'en' ? 'Refresh' : 'تحديث'}
+              aria-label={effectiveLang === 'en' ? 'Refresh' : 'تحديث'}
+            >
+              <RotateCw className={`w-4 h-4 ${inAppViewer.loading ? 'animate-spin text-[#1a73e8]' : ''}`} />
+            </button>
+
+            {inAppViewer.loading && (
+              <div className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden pointer-events-none">
+                <div className="h-full w-2/3 bg-gradient-to-l from-[#2563EB] via-sky-400 to-cyan-400 animate-pulse" />
+              </div>
+            )}
+          </header>
+
+          {/* Page Viewport */}
+          <div className="relative flex-1 min-h-0 bg-white">
+            {inAppViewer.mode === 'youtube' ? (
               <iframe
-                key={`${previewSite.url}-${previewSite.reloadKey}`}
-                src={apiUrl(
-                  `/api/browse?url=${encodeURIComponent(previewSite.url)}&lang=${effectiveLang}&view=mobile&unlock=1&safesearch=${
-                    safeSearchOff ? 'off' : 'on'
-                  }&dark=${isLightTheme ? '0' : '1'}`
-                )}
-                title={previewSite.title}
-                onLoad={() => setPreviewLoading(false)}
-                onError={() => setPreviewLoading(false)}
-                sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-presentation"
-                allow="autoplay; fullscreen; picture-in-picture"
-                referrerPolicy="no-referrer"
-                className="w-full h-full border-0"
+                key={`yt-${inAppViewer.url}-${inAppViewer.reloadKey}`}
+                src={`https://www.youtube.com/embed/${extractYouTubeVideoId(inAppViewer.url)}?playsinline=1&rel=0&modestbranding=1&autoplay=1`}
+                title={inAppViewer.title}
+                onLoad={() =>
+                  setInAppViewer((prev) =>
+                    prev && prev.url === inAppViewer.url ? { ...prev, loading: false } : prev
+                  )
+                }
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
+                referrerPolicy="strict-origin-when-cross-origin"
+                className="w-full h-full border-0 bg-black"
               />
-            </div>
+            ) : inAppViewer.mode === 'hybrid' ? (
+              inAppViewer.hybridHtml ? (
+                <iframe
+                  key={`hyb-${inAppViewer.url}-${inAppViewer.reloadKey}`}
+                  srcDoc={inAppViewer.hybridHtml}
+                  title={inAppViewer.title}
+                  onLoad={() =>
+                    setInAppViewer((prev) =>
+                      prev && prev.url === inAppViewer.url ? { ...prev, loading: false } : prev
+                    )
+                  }
+                  sandbox="allow-scripts allow-forms"
+                  allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full border-0 bg-white"
+                />
+              ) : (
+                <div
+                  className={`h-full w-full p-5 space-y-4 overflow-hidden ${
+                    isLightTheme ? 'bg-white' : 'bg-[#0b101d]'
+                  }`}
+                >
+                  <div
+                    className={`h-6 w-2/3 rounded-lg animate-pulse ${
+                      isLightTheme ? 'bg-slate-200' : 'bg-slate-800'
+                    }`}
+                  />
+                  <div
+                    className={`h-44 w-full rounded-xl animate-pulse ${
+                      isLightTheme ? 'bg-slate-100' : 'bg-slate-900'
+                    }`}
+                  />
+                  <div className="space-y-2.5">
+                    <div
+                      className={`h-3.5 w-full rounded animate-pulse ${
+                        isLightTheme ? 'bg-slate-200' : 'bg-slate-800'
+                      }`}
+                    />
+                    <div
+                      className={`h-3.5 w-11/12 rounded animate-pulse ${
+                        isLightTheme ? 'bg-slate-200' : 'bg-slate-800'
+                      }`}
+                    />
+                    <div
+                      className={`h-3.5 w-4/5 rounded animate-pulse ${
+                        isLightTheme ? 'bg-slate-200' : 'bg-slate-800'
+                      }`}
+                    />
+                  </div>
+                </div>
+              )
+            ) : inAppViewer.mode === 'reader' && inAppViewer.readerData ? (
+              <div
+                dir={inAppViewer.readerData.dir}
+                className={`h-full overflow-y-auto px-4 py-6 ${
+                  isLightTheme ? 'bg-white text-[#1f2937]' : 'bg-[#0b101d] text-slate-100'
+                }`}
+              >
+                <article className="max-w-3xl mx-auto space-y-5">
+                  <h1 className="text-2xl sm:text-3xl font-extrabold leading-snug">
+                    {inAppViewer.readerData.title}
+                  </h1>
+                  {inAppViewer.readerData.description && (
+                    <p
+                      className={`text-sm sm:text-base leading-relaxed border-s-4 ps-3 ${
+                        isLightTheme
+                          ? 'border-[#1a73e8] text-[#4b5563]'
+                          : 'border-sky-400 text-slate-300'
+                      }`}
+                    >
+                      {inAppViewer.readerData.description}
+                    </p>
+                  )}
+
+                  {inAppViewer.readerData.images.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {inAppViewer.readerData.images.slice(0, 6).map((imgSrc, iIdx) => (
+                        <div
+                          key={`${imgSrc}-${iIdx}`}
+                          className={`rounded-xl overflow-hidden border ${
+                            isLightTheme ? 'border-slate-200 bg-slate-50' : 'border-slate-800 bg-slate-900'
+                          }`}
+                        >
+                          <ProxyResilientImg
+                            primaryUrl={imgSrc}
+                            alt={inAppViewer.readerData?.title || inAppViewer.domain}
+                            unlocked={true}
+                            preferProxy={true}
+                            className="w-full max-h-64 object-cover"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-3.5 text-[15.5px] leading-8">
+                    {inAppViewer.readerData.text
+                      .split(/\n{2,}/)
+                      .map((p) => p.trim())
+                      .filter(Boolean)
+                      .map((paragraph, pIdx) => (
+                        <p key={pIdx} dir="auto">
+                          {paragraph}
+                        </p>
+                      ))}
+                  </div>
+
+                  {inAppViewer.readerData.links.length > 0 && (
+                    <div
+                      className={`pt-4 border-t space-y-2 ${
+                        isLightTheme ? 'border-slate-200' : 'border-slate-800'
+                      }`}
+                    >
+                      <h2 className="text-sm font-bold">
+                        {effectiveLang === 'en' ? 'Related Links on Page' : 'روابط الصفحة'}
+                      </h2>
+                      <div className="space-y-1.5">
+                        {inAppViewer.readerData.links.slice(0, 12).map((lnk, lIdx) => (
+                          <button
+                            key={`${lnk.url}-${lIdx}`}
+                            type="button"
+                            onClick={() => openInAppSiteViewer(lnk.url, lnk.title, false)}
+                            className={`block w-full text-start text-sm font-medium hover:underline truncate ${
+                              isLightTheme ? 'text-[#1a0dab]' : 'text-[#8ab4f8]'
+                            }`}
+                          >
+                            {lnk.title || lnk.url}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              </div>
+            ) : inAppViewer.hybridHtml ? (
+              <iframe
+                key={`hyb-${inAppViewer.url}-${inAppViewer.reloadKey}`}
+                srcDoc={inAppViewer.hybridHtml}
+                title={inAppViewer.title}
+                onLoad={() =>
+                  setInAppViewer((prev) =>
+                    prev && prev.url === inAppViewer.url ? { ...prev, loading: false } : prev
+                  )
+                }
+                sandbox="allow-scripts allow-forms allow-popups"
+                allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                referrerPolicy="no-referrer"
+                className="w-full h-full border-0 bg-white"
+              />
+            ) : (
+              <div
+                className={`h-full w-full flex flex-col items-center justify-center p-6 text-center space-y-3 ${
+                  isLightTheme ? 'bg-white text-slate-800' : 'bg-[#0b101d] text-slate-100'
+                }`}
+              >
+                <Loader2 className="w-8 h-8 animate-spin text-sky-500 mx-auto" />
+                <p className="text-sm font-semibold">
+                  {effectiveLang === 'en' ? 'Loading secure view...' : 'جارٍ جلب وتأمين عرض الموقع...'}
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}

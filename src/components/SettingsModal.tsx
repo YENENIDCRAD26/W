@@ -48,6 +48,21 @@ import {
   writeSafeSearchOff,
   broadcastSettingsChanged,
 } from '../utils/urlHelpers';
+import {
+  BraveShieldsConfig,
+  BrowserPrefs,
+  DEFAULT_BROWSER_PREFS,
+  DEFAULT_SHIELDS_CONFIG,
+  GOGGLES_CATALOG,
+  GoggleId,
+  BANGS_LIST,
+  readShieldsConfig,
+  writeShieldsConfig,
+  readBrowserPrefs,
+  writeBrowserPrefs,
+  clearAllLocalBrowserData,
+} from '../utils/braveSettings';
+import { ImeSafeInput } from './ImeSafeInput';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -58,6 +73,11 @@ interface SettingsModalProps {
   onChangeTheme?: (next: 'dark' | 'light') => void;
   dataSaverEnabled?: boolean;
   onToggleDataSaver?: () => void;
+  shieldsConfig?: BraveShieldsConfig;
+  onChangeShields?: (next: BraveShieldsConfig) => void;
+  browserPrefs?: BrowserPrefs;
+  onChangeBrowserPrefs?: (next: BrowserPrefs) => void;
+  onClearLeoChat?: () => void;
 }
 
 const SETTINGS_STORAGE_KEY = 'alaghalab_settings_v2';
@@ -134,13 +154,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeTheme,
   dataSaverEnabled = false,
   onToggleDataSaver,
+  shieldsConfig: propShields,
+  onChangeShields,
+  browserPrefs: propPrefs,
+  onChangeBrowserPrefs,
+  onClearLeoChat,
 }) => {
   const { user, openAccountModal, signInWithGoogle, isSigningIn } = useAuth();
   const [activeSubView, setActiveSubView] = useState<
-    'hub' | 'privacy' | 'media' | 'site_settings' | 'search_engines' | 'appearance' | 'about'
+    'hub' | 'privacy' | 'leo_ai' | 'media' | 'site_settings' | 'search_engines' | 'appearance' | 'about'
   >('hub');
   const [searchQuery, setSearchQuery] = useState('');
   const [settings, setSettings] = useState<AlaghalabSettingsState>(loadSettings());
+  const [shields, setShields] = useState<BraveShieldsConfig>(() => propShields || readShieldsConfig());
+  const [prefs, setPrefs] = useState<BrowserPrefs>(() => propPrefs || readBrowserPrefs());
+  const [chatClearedMsg, setChatClearedMsg] = useState(false);
   const [apiBaseInput, setApiBaseInput] = useState('');
   const [healthTesting, setHealthTesting] = useState(false);
   const [healthStatus, setHealthStatus] = useState<'idle' | 'ok' | 'err'>('idle');
@@ -154,12 +182,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!isOpen) return;
     const loaded = loadSettings();
     setSettings(loaded);
+    setShields(propShields || readShieldsConfig());
+    setPrefs(propPrefs || readBrowserPrefs());
     setApiBaseInput(getCustomApiBaseUrl());
     setHealthStatus('idle');
     setActiveSubView('hub');
     setSearchQuery('');
     setRatingThanks(false);
-  }, [isOpen]);
+    setChatClearedMsg(false);
+  }, [isOpen, propShields, propPrefs]);
 
   if (!isOpen) return null;
 
@@ -190,12 +221,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSaveAll = () => {
     try {
+      const mergedPrefs: BrowserPrefs = {
+        ...prefs,
+        defaultSearchEngine: settings.defaultSearchEngine,
+        searchSuggestions: settings.searchSuggestions,
+      };
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
       localStorage.setItem('alaghalab_browser_dark_v1', settings.darkBrowsing ? '1' : '0');
       localStorage.setItem('alaghalab_search_dark_v1', settings.darkBrowsing ? 'dark' : 'light');
       writeSafeSearchOff(settings.safeSearchOff);
       localStorage.setItem('alaghalab_auto_download_videos_v1', settings.autoDownloadVideos ? '1' : '0');
       localStorage.setItem('alaghalab_default_engine_v1', settings.defaultSearchEngine);
+      writeShieldsConfig(shields);
+      writeBrowserPrefs(mergedPrefs);
+      onChangeShields?.(shields);
+      onChangeBrowserPrefs?.(mergedPrefs);
       broadcastSettingsChanged();
 
       if (onChangeTheme) {
@@ -241,16 +281,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
             <div>
               <h3 className="text-sm font-bold text-slate-100">
-                {activeSubView === 'hub' && 'إعدادات متصفح Alaghalab Hub'}
-                {activeSubView === 'privacy' && 'الحماية والخصوصية و Firewall + VPN'}
+                {activeSubView === 'hub' && 'إعدادات متصفح WebNova Browser'}
+                {activeSubView === 'privacy' && 'Shields & Privacy — الدروع والخصوصية'}
+                {activeSubView === 'search_engines' && 'Search Engine — محرك البحث والعدسات'}
+                {activeSubView === 'leo_ai' && 'Leo AI — إعدادات المساعد الذكي'}
+                {activeSubView === 'appearance' && 'Appearance — المظهر والخط والأشرطة'}
                 {activeSubView === 'media' && 'إعدادات الوسائط و Widevine DRM'}
                 {activeSubView === 'site_settings' && 'إعدادات الموقع والأذونات'}
-                {activeSubView === 'search_engines' && 'محركات البحث'}
-                {activeSubView === 'appearance' && 'المظهر والعرض والتبويبات'}
-                {activeSubView === 'about' && 'لمحة عن Alaghalab Browser'}
+                {activeSubView === 'about' && 'لمحة عن WebNova Browser'}
               </h3>
               <p className="text-[11px] text-slate-400">
-                إدارة شاملة لخيارات الأمان، محركات البحث، والوسائط (Single Source of Truth)
+                دروع الخصوصية، محرك البحث، Leo AI، والمظهر
               </p>
             </div>
           </div>
@@ -268,13 +309,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="relative shrink-0">
             <div className="flex items-center gap-2 bg-slate-900 border border-slate-700/80 focus-within:border-sky-500 rounded-xl px-3 py-2 transition">
               <Search className="w-4 h-4 text-sky-400 shrink-0" />
-              <input
+              <ImeSafeInput
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onValueChange={(nextVal) => setSearchQuery(nextVal)}
                 placeholder="بحث في الإعدادات (الأمان، الوسائط، المظهر، الخصوصية...)"
-                className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-400 outline-none text-right"
+                className="bidi-safe flex-1 bg-transparent text-xs text-slate-100 caret-sky-400 placeholder-slate-400 outline-none"
                 dir="auto"
+                lang="ar"
+                autoComplete="off"
+                autoCorrect="off"
               />
               {searchQuery && (
                 <button
@@ -358,13 +402,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span>عنوان خادم البوابة المخصص (اختياري):</span>
                     </label>
                     <div className="flex items-center gap-1.5">
-                      <input
+                      <ImeSafeInput
                         type="url"
-                        dir="ltr"
+                        dir="auto"
+                        lang="ar"
+                        autoComplete="off"
+                        autoCorrect="off"
                         value={apiBaseInput}
-                        onChange={(e) => setApiBaseInput(e.target.value)}
+                        onValueChange={(nextVal) => setApiBaseInput(nextVal)}
                         placeholder="https://your-server.example.com"
-                        className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
+                        className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 caret-sky-400 placeholder-slate-500 outline-none focus:border-sky-500"
                       />
                       <button
                         type="button"
@@ -384,50 +431,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
 
-              {/* Section 1: Features (الميزات) */}
+              {/* Primary 4 Brave-Style Settings Sections */}
               <div className="space-y-1.5">
-                <div className="text-[11px] font-bold text-sky-400 px-1 flex items-center gap-1.5">
+                <div className="text-[11px] font-bold text-orange-400 px-1 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>الميزات (Features)</span>
+                  <span>الأقسام الرئيسية</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div
                     onClick={() => setActiveSubView('privacy')}
-                    className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-sky-500/60 cursor-pointer transition flex items-center justify-between group"
+                    className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-orange-500/60 cursor-pointer transition flex items-center justify-between group"
                   >
                     <div className="flex items-center gap-2.5">
-                      <Shield className="w-4 h-4 text-emerald-400" />
+                      <Shield className="w-4 h-4 text-orange-400" />
                       <div>
-                        <div className="font-bold text-slate-200 group-hover:text-sky-300">الحماية والخصوصية و VPN</div>
-                        <div className="text-[10.5px] text-slate-400">HTTPS-Only, DoH, مانع التتبع</div>
+                        <div className="font-bold text-slate-200 group-hover:text-orange-300">Shields &amp; Privacy</div>
+                        <div className="text-[10.5px] text-slate-400">الدروع، HTTPS، البصمة، مسح عند الخروج</div>
                       </div>
                     </div>
                     <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
                   </div>
 
-                  <div
-                    onClick={() => setActiveSubView('media')}
-                    className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-sky-500/60 cursor-pointer transition flex items-center justify-between group"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Tv className="w-4 h-4 text-purple-400" />
-                      <div>
-                        <div className="font-bold text-slate-200 group-hover:text-sky-300">الوسائط و Widevine DRM</div>
-                        <div className="text-[10.5px] text-slate-400">تشغيل الخلفية، مرشحات يوتيوب</div>
-                      </div>
-                    </div>
-                    <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
-                  </div>
-                </div>
-              </div>
-
-              {/* Section 2: General (عام) */}
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-bold text-sky-400 px-1 flex items-center gap-1.5">
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>عام (General)</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div
                     onClick={() => setActiveSubView('search_engines')}
                     className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-sky-500/60 cursor-pointer transition flex items-center justify-between group"
@@ -435,8 +459,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="flex items-center gap-2.5">
                       <Search className="w-4 h-4 text-amber-400" />
                       <div>
-                        <div className="font-bold text-slate-200 group-hover:text-sky-300">محركات البحث</div>
-                        <div className="text-[10.5px] text-slate-400">المحرك الافتراضي والمخصص</div>
+                        <div className="font-bold text-slate-200 group-hover:text-sky-300">Search Engine</div>
+                        <div className="text-[10.5px] text-slate-400">المحرك الافتراضي، الاقتراحات، Goggles</div>
+                      </div>
+                    </div>
+                    <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
+                  </div>
+
+                  <div
+                    onClick={() => setActiveSubView('leo_ai')}
+                    className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-rose-500/60 cursor-pointer transition flex items-center justify-between group"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Sparkles className="w-4 h-4 text-rose-400" />
+                      <div>
+                        <div className="font-bold text-slate-200 group-hover:text-rose-300">Leo AI</div>
+                        <div className="text-[10.5px] text-slate-400">أسلوب المساعد ومسح المحادثات</div>
                       </div>
                     </div>
                     <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
@@ -449,8 +487,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="flex items-center gap-2.5">
                       <Moon className="w-4 h-4 text-sky-400" />
                       <div>
-                        <div className="font-bold text-slate-200 group-hover:text-sky-300">المظهر والتبويبات</div>
-                        <div className="text-[10.5px] text-slate-400">ليلي/نهاري، مجموعات التبويبات</div>
+                        <div className="font-bold text-slate-200 group-hover:text-sky-300">Appearance</div>
+                        <div className="text-[10.5px] text-slate-400">المظهر، الشريط السفلي، حجم الخط</div>
+                      </div>
+                    </div>
+                    <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
+                  </div>
+                </div>
+              </div>
+
+              {/* Additional Features */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold text-sky-400 px-1 flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>خيارات إضافية</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div
+                    onClick={() => setActiveSubView('media')}
+                    className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-sky-500/60 cursor-pointer transition flex items-center justify-between group"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Tv className="w-4 h-4 text-purple-400" />
+                      <div>
+                        <div className="font-bold text-slate-200 group-hover:text-sky-300">الوسائط و Widevine DRM</div>
+                        <div className="text-[10.5px] text-slate-400">تشغيل الخلفية، مرشحات يوتيوب</div>
                       </div>
                     </div>
                     <ChevronLeft className="w-4 h-4 text-slate-500 group-hover:text-white" />
@@ -497,47 +558,119 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* Sub-Screen: Privacy & Security */}
+          {/* Sub-Screen: Shields & Privacy */}
           {activeSubView === 'privacy' && (
             <div className="space-y-3">
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                <div className="font-bold text-slate-100">مستوى حظر المتتبعات والإعلانات الافتراضي</div>
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-950 p-1 rounded-xl">
+                  {([
+                    { id: 'aggressive', label: 'عدواني (Aggressive)' },
+                    { id: 'standard', label: 'قياسي (Standard)' },
+                    { id: 'disabled', label: 'معطّل (Disabled)' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setShields((prev) => ({ ...prev, trackersMode: opt.id }))}
+                      className={`py-1.5 rounded-lg text-[10.5px] font-bold transition ${
+                        shields.trackersMode === opt.id ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
-                  <span className="font-bold text-slate-100 block">فرض الاتصال المشفر (HTTPS-Only)</span>
-                  <span className="text-[11px] text-slate-400">ترقية الروابط تلقائياً ومنع اتصالات HTTP الضعيفة</span>
+                  <span className="font-bold text-slate-100 block">الترقية إلى اتصال آمن (HTTPS-Only)</span>
+                  <span className="text-[11px] text-slate-400">ترقية الروابط تلقائياً ومنع اتصالات HTTP غير المشفرة</span>
                 </div>
                 <input
                   type="checkbox"
-                  checked={settings.httpsOnly}
-                  onChange={(e) => updateSetting('httpsOnly', e.target.checked)}
+                  checked={shields.httpsUpgrade}
+                  onChange={(e) => {
+                    setShields((prev) => ({ ...prev, httpsUpgrade: e.target.checked }));
+                    updateSetting('httpsOnly', e.target.checked);
+                  }}
                   className="w-4 h-4 accent-sky-500 cursor-pointer"
                 />
               </label>
 
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
-                  <span className="font-bold text-slate-100 block">تشفير استعلامات DNS (DoH)</span>
-                  <span className="text-[11px] text-slate-400">حماية الاستعلامات عبر Cloudflare / Google DoH</span>
+                  <span className="font-bold text-slate-100 block">حظر النصوص البرمجية (Block Scripts)</span>
+                  <span className="text-[11px] text-slate-400">تعطيل الجافاسكربت في الصفحات الثقيلة لتسريع الاستعراض</span>
                 </div>
                 <input
                   type="checkbox"
-                  checked={settings.dohEnabled}
-                  onChange={(e) => updateSetting('dohEnabled', e.target.checked)}
-                  className="w-4 h-4 accent-sky-500 cursor-pointer"
+                  checked={shields.blockScripts}
+                  onChange={(e) => setShields((prev) => ({ ...prev, blockScripts: e.target.checked }))}
+                  className="w-4 h-4 accent-orange-500 cursor-pointer"
                 />
               </label>
 
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
-                  <span className="font-bold text-slate-100 block">حظر التتبع وتقسيم الكوكيز (Tracker Blocker)</span>
-                  <span className="text-[11px] text-slate-400">منع بصمات الأصابع الإعلانية والتتبع عبر المواقع</span>
+                  <span className="font-bold text-slate-100 block">حظر البصمة الرقمية (Block Fingerprinting)</span>
+                  <span className="text-[11px] text-slate-400">حماية هوية المتصفح ومنع التتبع عبر خصائص الجهاز</span>
                 </div>
                 <input
                   type="checkbox"
-                  checked={settings.trackerBlocker}
-                  onChange={(e) => updateSetting('trackerBlocker', e.target.checked)}
+                  checked={shields.blockFingerprinting}
+                  onChange={(e) => setShields((prev) => ({ ...prev, blockFingerprinting: e.target.checked }))}
                   className="w-4 h-4 accent-sky-500 cursor-pointer"
                 />
               </label>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                <div className="font-bold text-slate-100">سياسة ملفات تعريف الارتباط (Cookies)</div>
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-950 p-1 rounded-xl">
+                  {([
+                    { id: 'cross_site', label: 'الطرف الثالث فقط' },
+                    { id: 'all', label: 'حظر الكل' },
+                    { id: 'allow', label: 'السماح' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setShields((prev) => ({ ...prev, cookiePolicy: opt.id }))}
+                      className={`py-1.5 rounded-lg text-[10.5px] font-bold transition ${
+                        shields.cookiePolicy === opt.id ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-rose-950/25 border border-rose-500/40 cursor-pointer">
+                <div>
+                  <span className="font-bold text-rose-200 block">مسح البيانات عند الخروج (Clear Data on Exit)</span>
+                  <span className="text-[11px] text-rose-300/80">حذف سجل البحث والذاكرة المؤقتة تلقائياً عند إغلاق المتصفح</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.clearDataOnExit}
+                  onChange={(e) => setPrefs((prev) => ({ ...prev, clearDataOnExit: e.target.checked }))}
+                  className="w-4 h-4 accent-rose-500 cursor-pointer"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => {
+                  clearAllLocalBrowserData();
+                  setSavedToast(true);
+                  window.setTimeout(() => setSavedToast(false), 1800);
+                }}
+                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-rose-900/60 border border-slate-700 text-rose-300 font-bold text-xs transition"
+              >
+                مسح السجل والذاكرة المؤقتة الآن
+              </button>
 
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
@@ -545,7 +678,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     فلترة البحث الآمن ({settings.safeSearchOff ? 'safe=off' : 'safe=active'})
                   </span>
                   <span className="text-[11px] text-slate-400">
-                    إيقاف الفلترة يضيف safe=off لروابط Google وadlt=off لـ Bing — علماً أن إعدادات الحساب أو الشبكة قد تفرض قيوداً إضافية.
+                    إيقاف الفلترة يضيف safe=off لروابط Google وadlt=off لـ Bing
                   </span>
                 </div>
                 <input
@@ -555,6 +688,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="w-4 h-4 accent-amber-500 cursor-pointer"
                 />
               </label>
+            </div>
+          )}
+
+          {/* Sub-Screen: Leo AI */}
+          {activeSubView === 'leo_ai' && (
+            <div className="space-y-3">
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                <div className="font-bold text-slate-100">أسلوب ردود Leo AI</div>
+                <p className="text-[11px] text-slate-400">اختر درجة الاختصار والتفصيل في التلخيص وإجابات الصفحة الحالية.</p>
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-950 p-1 rounded-xl">
+                  {([
+                    { id: 'concise', label: 'مختصر' },
+                    { id: 'balanced', label: 'متوازن' },
+                    { id: 'detailed', label: 'مفصّل' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPrefs((prev) => ({ ...prev, leoStyle: opt.id }))}
+                      className={`py-1.5 rounded-lg text-xs font-bold transition ${
+                        prefs.leoStyle === opt.id ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                <div className="font-bold text-slate-100">سجل محادثات Leo AI المحلية</div>
+                <p className="text-[11px] text-slate-400">لا يتم تخزين محادثاتك في الخادم. يمكنك مسح السجل المحلي في أي وقت.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearLeoChat?.();
+                    setChatClearedMsg(true);
+                    window.setTimeout(() => setChatClearedMsg(false), 2500);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-bold transition"
+                >
+                  {chatClearedMsg ? 'تم مسح سجل المحادثات ✓' : 'مسح سجل محادثات Leo AI'}
+                </button>
+              </div>
             </div>
           )}
 
@@ -631,7 +808,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* Sub-Screen: Search Engines */}
+          {/* Sub-Screen: Search Engines & Goggles */}
           {activeSubView === 'search_engines' && (
             <div className="space-y-3">
               <div className="space-y-1.5">
@@ -641,32 +818,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => updateSetting('defaultSearchEngine', e.target.value)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none"
                 >
-                  <option value="alghallab">Alaghalab Search (الذكي متعدد المحركات)</option>
+                  <option value="brave">Brave Search (خصوصية + Goggles + مناقشات)</option>
+                  <option value="alghallab">WebNova Multi-Engine (الذكي متعدد المحركات)</option>
                   <option value="google">Google (جوجل)</option>
                   <option value="duckduckgo">DuckDuckGo (خصوصية تامة)</option>
-                  <option value="qwant">Qwant (أوروبي آمن)</option>
                   <option value="bing">Bing (مايكروسوفت)</option>
                   <option value="startpage">Startpage (نتائج جوجل بخصوصية)</option>
                 </select>
               </div>
 
-              <div className="space-y-1.5">
-                <span className="font-bold text-slate-200 block">محرك بحث مخصص (Custom Search Engine URL)</span>
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={settings.customSearchEngineUrl}
-                  onChange={(e) => updateSetting('customSearchEngineUrl', e.target.value)}
-                  placeholder="https://example.com/search?q=%s"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 outline-none"
-                />
-                <span className="text-[10.5px] text-slate-400 block">تأكد من وجود رمز %s ليمثل استعلام البحث</span>
-              </div>
-
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
                   <span className="font-bold text-slate-100 block">اقتراحات البحث التلقائية (Search Suggestions)</span>
-                  <span className="text-[11px] text-slate-400">عرض الكلمات الرائجة أثناء الكتابة (تُعطل في الوضع الخاص)</span>
+                  <span className="text-[11px] text-slate-400">عرض الاقتراحات أثناء الكتابة (تُعطل في النافذة الخاصة)</span>
                 </div>
                 <input
                   type="checkbox"
@@ -675,6 +839,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="w-4 h-4 accent-sky-500 cursor-pointer"
                 />
               </label>
+
+              {/* Goggles Management */}
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                <div className="font-bold text-orange-300">إدارة العدسات المخصصة (Goggles)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                  {GOGGLES_CATALOG.filter((g) => g.id !== 'all').map((g) => {
+                    const checked = prefs.enabledGoggles.includes(g.id);
+                    return (
+                      <label key={g.id} className="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-slate-800/70">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setPrefs((prev) => {
+                              const nextSet = new Set<GoggleId>(prev.enabledGoggles);
+                              nextSet.add('all');
+                              if (e.target.checked) nextSet.add(g.id);
+                              else nextSet.delete(g.id);
+                              return { ...prev, enabledGoggles: Array.from(nextSet) };
+                            });
+                          }}
+                          className="accent-orange-500"
+                        />
+                        <span>{g.labelAr}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Bangs Cheat-Sheet */}
+              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5">
+                <div className="font-bold text-sky-300">اختصارات البحث السريع (Bangs)</div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300">
+                  {BANGS_LIST.slice(0, 6).map((b) => (
+                    <span key={b.bang}>
+                      <code className="text-orange-400 font-mono">{b.bang}</code> {b.labelAr}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
@@ -722,13 +927,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* Sub-Screen: Appearance & Tabs */}
+          {/* Sub-Screen: Appearance, Bottom Bar & Font Size */}
           {activeSubView === 'appearance' && (
             <div className="space-y-3">
               <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800">
                 <div>
                   <span className="font-bold text-slate-100 block">مظهر المتصفح (Theme)</span>
-                  <span className="text-[11px] text-slate-400">التبديل بين الوضع المظلم والنهاري المريح</span>
+                  <span className="text-[11px] text-slate-400">التبديل بين الوضع المظلم والنهاري</span>
                 </div>
                 <div className="flex items-center gap-1 bg-slate-950 border border-slate-700 rounded-lg p-0.5">
                   <button
@@ -753,6 +958,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800">
+                <div>
+                  <span className="font-bold text-slate-100 block">حجم الخط (Font Size)</span>
+                  <span className="text-[11px] text-slate-400">ضبط حجم الخط الأساسي في واجهة المتصفح</span>
+                </div>
+                <div className="flex items-center gap-1 bg-slate-950 border border-slate-700 rounded-lg p-0.5">
+                  {([
+                    { id: 'sm', label: 'صغير' },
+                    { id: 'md', label: 'متوسط' },
+                    { id: 'lg', label: 'كبير' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPrefs((prev) => ({ ...prev, fontSize: opt.id }))}
+                      className={`px-2.5 py-1 rounded text-xs font-bold ${
+                        prefs.fontSize === opt.id ? 'bg-sky-600 text-white' : 'text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
+                <div>
+                  <span className="font-bold text-slate-100 block">إظهار شريط الأدوات السفلي</span>
+                  <span className="text-[11px] text-slate-400">شريط التنقل السريع (البحث، التحميلات، Leo AI)</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.showBottomBar}
+                  onChange={(e) => setPrefs((prev) => ({ ...prev, showBottomBar: e.target.checked }))}
+                  className="w-4 h-4 accent-sky-500 cursor-pointer"
+                />
+              </label>
 
               <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>

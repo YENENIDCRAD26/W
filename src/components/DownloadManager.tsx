@@ -22,6 +22,7 @@ import {
 import { DownloadItem, DownloadCategory } from '../types/browser';
 import { apiUrl } from '../utils/apiBase';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
+import { ImeSafeInput } from './ImeSafeInput';
 
 interface DownloadManagerProps {
   downloads: DownloadItem[];
@@ -54,6 +55,8 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
   onWebSearch,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [hasSearchText, setHasSearchText] = useState(false);
+  const searchInputRef = React.useRef<HTMLInputElement>(null);
   const [selectedCategory, setSelectedCategory] = useState<DownloadCategory>('all');
   const [previewItem, setPreviewItem] = useState<DownloadItem | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -205,26 +208,36 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (searchQuery.trim() && filteredDownloads.length === 0 && onWebSearch) {
-              onWebSearch(searchQuery.trim());
+            const liveVal = (searchInputRef.current?.value ?? searchQuery).trim();
+            if (liveVal && filteredDownloads.length === 0 && onWebSearch) {
+              onWebSearch(liveVal);
             }
           }}
           className="mt-2.5 relative flex items-center gap-1.5"
         >
           <div className="relative flex-1">
-            <input
+            <ImeSafeInput
+              inputRef={searchInputRef}
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onValueChange={(nextVal) => setSearchQuery(nextVal)}
+              onPresenceChange={(hasText) => setHasSearchText(hasText)}
               placeholder="بحث في الملفات أو الويب..."
-              className="w-full bg-[#1e293b]/80 border border-slate-700/60 rounded-xl px-3 py-1.5 pl-8 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition"
+              dir="auto"
+              lang="ar"
+              autoComplete="off"
+              autoCorrect="off"
+              className="bidi-safe w-full bg-[#1e293b]/80 border border-slate-700/60 rounded-xl px-3 py-1.5 pl-8 text-xs text-slate-200 caret-sky-400 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition"
             />
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
           </div>
-          {searchQuery.trim() && onWebSearch && (
+          {(searchQuery.trim() || hasSearchText) && onWebSearch && (
             <button
               type="button"
-              onClick={() => onWebSearch(searchQuery.trim())}
+              onClick={() => {
+                const liveVal = (searchInputRef.current?.value ?? searchQuery).trim();
+                if (liveVal) onWebSearch(liveVal);
+              }}
               className="px-2.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 transition"
               title="بحث في الويب عبر Google Search"
             >
@@ -543,13 +556,17 @@ export const DownloadManager: React.FC<DownloadManagerProps> = ({
                 <label className="block text-xs font-medium text-slate-300 mb-1">
                   رابط الملف (URL)
                 </label>
-                <input
+                <ImeSafeInput
                   type="text"
                   required
                   value={newFileUrl}
-                  onChange={(e) => setNewFileUrl(e.target.value)}
+                  onValueChange={(nextVal) => setNewFileUrl(nextVal)}
                   placeholder="https://example.com/files/document.pdf"
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono text-left dir-ltr outline-none focus:border-sky-500"
+                  dir="auto"
+                  lang="ar"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200 caret-sky-400 font-mono text-left outline-none focus:border-sky-500"
                 />
               </div>
 

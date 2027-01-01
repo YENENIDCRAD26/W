@@ -8,7 +8,6 @@ import {
   Languages,
   ZoomIn,
   ZoomOut,
-  ExternalLink,
   RotateCw,
   Loader2,
   Globe,
@@ -52,17 +51,27 @@ import {
   Layers,
   Maximize2,
   Minimize2,
+  MoreVertical,
+  LayoutGrid,
 } from 'lucide-react';
 import { BrowserTab } from '../types/browser';
 import { classifySiteUrl, SiteClassification } from '../utils/siteClassifier';
 import type { DohProviderId } from './VpnTunnelModal';
 import { apiUrl } from '../utils/apiBase';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
+import { ImeSafeInput } from './ImeSafeInput';
 import {
   readSafeSearchOff,
   writeSafeSearchOff,
+  extractYouTubeVideoId,
   SETTINGS_CHANGED_EVENT,
 } from '../utils/urlHelpers';
+import {
+  detectSearchEngineFromUrl,
+  getUnifiedSearchEngine,
+  UNIFIED_SEARCH_ENGINES,
+} from '../utils/braveSettings';
+import { fetchHybridPageHtml, isFeedUrl, type ParsedFeed } from '../utils/hybridHtmlRenderer';
 
 interface WebCanvasProps {
   activeTab: BrowserTab;
@@ -88,6 +97,9 @@ interface WebCanvasProps {
   onRouteChange?: (next: ConnectionRouteId) => void;
   onOpenVpnModal?: () => void;
   onRegisterBackHandler?: (fn: () => boolean) => () => void;
+  onScrollDirectionChange?: (dir: 'up' | 'down') => void;
+  onInstantSearch?: (engineId: string, query: string) => void;
+  appTheme?: 'dark' | 'light';
 }
 
 type WebDisplayLang = 'auto' | 'ar' | 'en';
@@ -149,8 +161,7 @@ function buildSiteRelatedQuery(rawUrl: string, title?: string): string {
   }
 }
 
-function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
-  const mkt = lang === 'en' ? 'en-US' : 'ar-SA';
+function getSearchEngines(lang: 'ar' | 'en', _safeSearchOff: boolean) {
   const wikiHost = lang === 'en' ? 'en.wikipedia.org' : 'ar.wikipedia.org';
   return [
     {
@@ -158,15 +169,8 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       label: 'Bing',
       hostMatch: 'bing.com',
       isOnion: false,
-      buildUrl: (q: string) => {
-        const hasAr = /[\u0600-\u06FF]/.test(q);
-        const bingMkt = lang === 'en' ? 'en-US' : safeSearchOff ? 'en-GB' : hasAr ? 'ar-SA' : 'en-GB';
-        const bingCc = lang === 'en' ? 'US' : safeSearchOff ? 'GB' : hasAr ? 'SA' : 'GB';
-        const bingSetLang = lang === 'en' ? 'en' : hasAr ? 'ar' : 'en';
-        return q
-          ? `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`
-          : `https://www.bing.com/?mkt=${bingMkt}&cc=${bingCc}&setlang=${bingSetLang}${safeSearchOff ? '&adlt=off' : ''}`;
-      },
+      buildUrl: (q: string) =>
+        q ? `https://www.bing.com/search?q=${encodeURIComponent(q)}` : 'https://www.bing.com',
     },
     {
       id: 'yandex',
@@ -174,9 +178,7 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       hostMatch: 'yandex.com',
       isOnion: false,
       buildUrl: (q: string) =>
-        q
-          ? `https://yandex.com/search/?text=${encodeURIComponent(q)}${safeSearchOff ? '&fyandex=0' : ''}`
-          : `https://yandex.com${safeSearchOff ? '/?fyandex=0' : ''}`,
+        q ? `https://yandex.com/search/?text=${encodeURIComponent(q)}` : 'https://yandex.com',
     },
     {
       id: 'wiki',
@@ -192,9 +194,7 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       hostMatch: 'google.com',
       isOnion: false,
       buildUrl: (q: string) =>
-        q
-          ? `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${lang}${safeSearchOff ? '&safe=off' : ''}`
-          : `https://www.google.com/?hl=${lang}${safeSearchOff ? '&safe=off' : ''}`,
+        q ? `https://www.google.com/search?q=${encodeURIComponent(q)}` : 'https://www.google.com',
     },
     {
       id: 'ddg',
@@ -202,9 +202,7 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       hostMatch: 'duckduckgo.com',
       isOnion: false,
       buildUrl: (q: string) =>
-        q
-          ? `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}${safeSearchOff ? '&kp=-2' : ''}`
-          : `https://duckduckgo.com${safeSearchOff ? '/?kp=-2' : ''}`,
+        q ? `https://duckduckgo.com/?q=${encodeURIComponent(q)}` : 'https://duckduckgo.com',
     },
     {
       id: 'brave',
@@ -212,9 +210,7 @@ function getSearchEngines(lang: 'ar' | 'en', safeSearchOff: boolean) {
       hostMatch: 'search.brave.com',
       isOnion: false,
       buildUrl: (q: string) =>
-        q
-          ? `https://search.brave.com/search?q=${encodeURIComponent(q)}`
-          : 'https://search.brave.com',
+        q ? `https://search.brave.com/search?q=${encodeURIComponent(q)}` : 'https://search.brave.com',
     },
     {
       id: 'ahmia',
@@ -315,11 +311,10 @@ const CANVAS_TEXT = {
     slowNotice: 'يستغرق الموقع وقتاً أطول للتحميل',
     retryBtn: 'إعادة المحاولة',
     openReaderBtn: 'وضع القراءة',
-    openExternalBtn: 'فتح خارجياً',
     readerBanner: 'وضع القراءة المستخرج من الموقع الحي',
     readerLoading: 'جارٍ استخراج نص الصفحة...',
-    readerErrorFallback: 'تعذر استخراج المقال',
-    readerConnectError: 'تعذر الاتصال بالخادم',
+    readerErrorFallback: 'عرض مبسّط لصفحة الويب',
+    readerConnectError: 'عرض مبسّط لصفحة الويب',
     backToLive: 'العودة للعرض المباشر',
     openEngineHeading: 'افتح أي محرك بحث مباشرة داخل هذه النافذة:',
     gatewayNotice:
@@ -339,9 +334,9 @@ const CANVAS_TEXT = {
     alwaysApproveBtn: 'الموافقة الدائمة وتخطي التنبيه مستقبلاً',
     directDownloadFileBtn: 'تنزيل الملف مباشرة',
     translatingReader: 'جارٍ الترجمة الفورية للعربية...',
-    safeSearchOffLabel: 'البحث الآمن: متوقف',
-    safeSearchOnLabel: 'البحث الآمن: مفعّل',
-    safeSearchTooltip: 'إيقاف البحث والتصفح الآمن بشكل حقيقي (ADLT=OFF / kp=-2 / safe=off)',
+    safeSearchOffLabel: 'عدم الفلترة: مفعّل',
+    safeSearchOnLabel: 'الوضع القياسي',
+    safeSearchTooltip: 'التبديل بنقرة واحدة بين عدم الفلترة (وضوح كامل وبدون حجب safe=off) والوضع القياسي',
     routeTooltip: 'اختيار مسار الاتصال متعدد IP والمتصفحات لفك القيود',
     routeAuto: 'IP متعدد (تلقائي)',
     routeIpv4: 'IPv4 مباشر',
@@ -377,11 +372,10 @@ const CANVAS_TEXT = {
     slowNotice: 'This site is taking longer than usual to respond',
     retryBtn: 'Retry',
     openReaderBtn: 'Reader Mode',
-    openExternalBtn: 'Open External',
     readerBanner: 'Reader Mode extracted from the live website',
     readerLoading: 'Extracting clean page text...',
-    readerErrorFallback: 'Could not extract article content',
-    readerConnectError: 'Failed to reach server',
+    readerErrorFallback: 'Simplified in-app page view',
+    readerConnectError: 'Simplified in-app page view',
     backToLive: 'Back to live view',
     openEngineHeading: 'Open any search engine directly inside this window:',
     gatewayNotice:
@@ -401,9 +395,9 @@ const CANVAS_TEXT = {
     alwaysApproveBtn: 'Always Approve & Skip Notice Next Time',
     directDownloadFileBtn: 'Download File Directly',
     translatingReader: 'Translating to Arabic...',
-    safeSearchOffLabel: 'SafeSearch: OFF',
-    safeSearchOnLabel: 'SafeSearch: ON',
-    safeSearchTooltip: 'Disable SafeSearch & safe browsing filters (ADLT=OFF / kp=-2 / safe=off)',
+    safeSearchOffLabel: 'Unfiltered: ON',
+    safeSearchOnLabel: 'Standard Mode',
+    safeSearchTooltip: 'One-click toggle between Unfiltered Mode (full clarity, safe=off) and Standard Mode',
     routeTooltip: 'Switch multi-IP egress & browser profile route',
     routeAuto: 'Multi-IP Auto',
     routeIpv4: 'Direct IPv4',
@@ -454,6 +448,40 @@ function extractQueryFromUrl(url: string, fallback?: string): string {
   return fallback ? cleanQuery(fallback) : '';
 }
 
+const FRAME_RESTRICTED_HOST_PATTERNS = [
+  /(^|\.)news\.google\./i,
+  /(^|\.)mail\.google\./i,
+  /(^|\.)accounts\.google\./i,
+  /(^|\.)drive\.google\./i,
+  /(^|\.)docs\.google\./i,
+  /(^|\.)calendar\.google\./i,
+  /(^|\.)photos\.google\./i,
+  /(^|\.)play\.google\./i,
+  /(^|\.)outlook\.(live|office)\.com$/i,
+  /(^|\.)login\.microsoftonline\.com$/i,
+  /(^|\.)facebook\.com$/i,
+  /(^|\.)instagram\.com$/i,
+  /(^|\.)twitter\.com$/i,
+  /(^|\.)x\.com$/i,
+  /(^|\.)linkedin\.com$/i,
+  /(^|\.)yandex\.(com|ru|by|kz|ua)$/i,
+  /(^|\.)google\.[a-z.]{2,6}$/i,
+  /(^|\.)bing\.com$/i,
+  /(^|\.)search\.brave\.com$/i,
+  /(^|\.)duckduckgo\.com$/i,
+  /(^|\.)youtube\.com$/i,
+  /(^|\.)reddit\.com$/i,
+];
+
+function isFrameRestrictedHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return FRAME_RESTRICTED_HOST_PATTERNS.some((re) => re.test(host));
+  } catch {
+    return false;
+  }
+}
+
 export const WebCanvas: React.FC<WebCanvasProps> = ({
   activeTab,
   secondTab,
@@ -478,7 +506,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   onRouteChange,
   onOpenVpnModal,
   onRegisterBackHandler,
+  onScrollDirectionChange,
+  onInstantSearch,
+  appTheme = 'light',
 }) => {
+  const isAppLight = appTheme === 'light';
   const [webLang, setWebLang] = useState<WebDisplayLang>(() => {
     try {
       const saved = localStorage.getItem('alaghalab_web_lang_v1');
@@ -545,7 +577,58 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   const [readerDirOverride, setReaderDirOverride] = useState<ReaderDirOverride>('auto');
   const [fontSize, setFontSize] = useState<number>(16);
   const [showToolsPanel, setShowToolsPanel] = useState<boolean>(false);
-  const [showEnginesBar, setShowEnginesBar] = useState<boolean>(true);
+  const [showEnginesBar, setShowEnginesBar] = useState<boolean>(false);
+  const [isCanvasBarCollapsed, setIsCanvasBarCollapsed] = useState<boolean>(false);
+  const [isRelatedBarHidden, setIsRelatedBarHidden] = useState<boolean>(false);
+  const [instantEngineOverride, setInstantEngineOverride] = useState<Record<string, string>>({});
+  const [instantQueryMap, setInstantQueryMap] = useState<Record<string, string>>({});
+  const [instantResultsMap, setInstantResultsMap] = useState<
+    Record<
+      string,
+      {
+        engineId: string;
+        query: string;
+        loading: boolean;
+        error: string | null;
+        items: Array<{ title: string; url: string; domain: string; siteName?: string; snippet: string }>;
+      }
+    >
+  >({});
+  const instantAbortRef = useRef<AbortController | null>(null);
+  const instantSerpCacheRef = useRef<
+    Map<string, Array<{ title: string; url: string; domain: string; siteName?: string; snippet: string }>>
+  >(new Map());
+  const [hybridActiveMap, setHybridActiveMap] = useState<Record<string, boolean>>({});
+  const [hybridDocMap, setHybridDocMap] = useState<
+    Record<
+      string,
+      {
+        url: string;
+        title: string;
+        html: string;
+        feed?: ParsedFeed;
+        loading: boolean;
+        error: string | null;
+        source?: string;
+      }
+    >
+  >({});
+  const hybridAbortRef = useRef<AbortController | null>(null);
+  const [ytMetaMap, setYtMetaMap] = useState<Record<string, { title?: string; author?: string }>>({});
+  const isReaderModeRef = useRef<boolean>(isReaderMode);
+  isReaderModeRef.current = isReaderMode;
+  const activeTabIdRef = useRef<string>(activeTab.id);
+  activeTabIdRef.current = activeTab.id;
+  const onToggleReaderModeRef = useRef(onToggleReaderMode);
+  onToggleReaderModeRef.current = onToggleReaderMode;
+  const autoReaderFallbackUrlRef = useRef<string>('');
+  const [proxyFallbackMap, setProxyFallbackMap] = useState<Record<string, boolean>>({});
+  const [layoutBrokenMap, setLayoutBrokenMap] = useState<
+    Record<string, { url: string; reason: 'css' | 'spa' }>
+  >({});
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const instantInputRef = useRef<HTMLInputElement>(null);
+  const blacklistInputRef = useRef<HTMLInputElement>(null);
   const [showMediaPanel, setShowMediaPanel] = useState<boolean>(false);
   const [showVideoStudio, setShowVideoStudio] = useState<boolean>(false);
   const [studioActiveIdx, setStudioActiveIdx] = useState<number>(0);
@@ -583,10 +666,30 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   const [frameReloadKey, setFrameReloadKey] = useState<number>(0);
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
   const [slowLoadMap, setSlowLoadMap] = useState<Record<string, boolean>>({});
+  const [loadProgressMap, setLoadProgressMap] = useState<Record<string, number>>({});
+  const [dismissedPreviewMap, setDismissedPreviewMap] = useState<Record<string, boolean>>({});
+  const readerCacheRef = React.useRef<
+    Map<
+      string,
+      {
+        url: string;
+        langMode: WebDisplayLang;
+        title: string;
+        description?: string;
+        images?: string[];
+        text: string;
+        dir?: 'rtl' | 'ltr';
+        lang?: 'ar' | 'en';
+        error?: string;
+      }
+    >
+  >(new Map());
   const [readerData, setReaderData] = useState<{
     url: string;
     langMode: WebDisplayLang;
     title: string;
+    description?: string;
+    images?: string[];
     text: string;
     dir?: 'rtl' | 'ltr';
     lang?: 'ar' | 'en';
@@ -692,6 +795,39 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     maximized?: boolean;
   } | null>(null);
   const [overlayDismissToast, setOverlayDismissToast] = useState<string | null>(null);
+  const overlayToastTimerRef = useRef<number | null>(null);
+  const adToastTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      if (overlayToastTimerRef.current) window.clearTimeout(overlayToastTimerRef.current);
+      if (adToastTimerRef.current) window.clearTimeout(adToastTimerRef.current);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      hybridAbortRef.current?.abort();
+      instantAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleScrollContainer = useCallback(
+    (tabId: string, e: React.UIEvent<HTMLDivElement>) => {
+      const top = e.currentTarget.scrollTop;
+      const prev = lastScrollTopRef.current[tabId] ?? 0;
+      const delta = top - prev;
+      lastScrollTopRef.current[tabId] = top;
+      if (top < 16) {
+        setIsCanvasBarCollapsed(false);
+        onScrollDirectionChange?.('up');
+        return;
+      }
+      if (Math.abs(delta) < 12) return;
+      const dir = delta > 0 ? 'down' : 'up';
+      setIsCanvasBarCollapsed(dir === 'down');
+      onScrollDirectionChange?.(dir);
+    },
+    [onScrollDirectionChange]
+  );
 
   const closePopupWindow = useCallback(() => {
     setActivePopupWindow((prev) => {
@@ -718,7 +854,8 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
       } catch {}
     }
     setOverlayDismissToast(webLang === 'en' ? 'Overlay dismissal requested' : 'تم إرسال أمر إغلاق النوافذ');
-    window.setTimeout(() => setOverlayDismissToast(null), 2600);
+    if (overlayToastTimerRef.current) window.clearTimeout(overlayToastTimerRef.current);
+    overlayToastTimerRef.current = window.setTimeout(() => setOverlayDismissToast(null), 2600);
   }, [activePopupWindow, closePopupWindow, webLang]);
 
   useEffect(() => {
@@ -972,11 +1109,15 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     setSafeSearchOff(next);
     writeSafeSearchOff(next);
     if (isExternalWebUrl(activeTab.url)) {
-      internalNavUrlsRef.current.delete(activeTab.url);
-      setIframeSrcMap((prev) => ({ ...prev, [activeTab.id]: activeTab.url }));
-      setFrameReloadKey((k) => k + 1);
-      setLoadingMap((prev) => ({ ...prev, [activeTab.id]: true }));
-      setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
+      if (isFeedUrl(activeTab.url) || hybridActiveRef.current[activeTab.id]) {
+        void loadHybridForTab(activeTab.id, activeTab.url, activeTab.title, next);
+      } else {
+        internalNavUrlsRef.current.delete(activeTab.url);
+        setIframeSrcMap((prev) => ({ ...prev, [activeTab.id]: activeTab.url }));
+        setFrameReloadKey((k) => k + 1);
+        setLoadingMap((prev) => ({ ...prev, [activeTab.id]: true }));
+        setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
+      }
     }
   };
 
@@ -1076,18 +1217,292 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
   };
 
-  // Show fast in-window recovery banner if an external iframe stays loading > 6 seconds
+  const loadHybridForTab = useCallback(
+    async (tabId: string, targetUrl: string, hintTitle?: string, unfilteredOverride?: boolean) => {
+      if (!isExternalWebUrl(targetUrl)) return;
+      if (extractYouTubeVideoId(targetUrl)) {
+        hybridActiveRef.current[tabId] = false;
+        setHybridActiveMap((prev) => (prev[tabId] ? { ...prev, [tabId]: false } : prev));
+        setLoadingMap((prev) => (prev[tabId] === false ? prev : { ...prev, [tabId]: false }));
+        return;
+      }
+      if (hybridAbortRef.current) {
+        hybridAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      hybridAbortRef.current = controller;
+      const isUnfiltered = typeof unfilteredOverride === 'boolean' ? unfilteredOverride : safeSearchOff;
+
+      hybridDocUrlRef.current[tabId] = targetUrl;
+      setSlowLoadMap((prev) => (prev[tabId] === false ? prev : { ...prev, [tabId]: false }));
+      setDismissedPreviewMap((prev) => ({ ...prev, [tabId]: false }));
+      setHybridDocMap((prev) => ({
+        ...prev,
+        [tabId]: {
+          url: targetUrl,
+          title: hintTitle || getHostnameSafe(targetUrl),
+          html: prev[tabId]?.url === targetUrl ? prev[tabId].html : '',
+          feed: prev[tabId]?.url === targetUrl ? prev[tabId].feed : undefined,
+          loading: true,
+          error: null,
+        },
+      }));
+
+      const clearHybridQuietly = () => {
+        hybridActiveRef.current[tabId] = false;
+        setHybridActiveMap((prev) => (prev[tabId] ? { ...prev, [tabId]: false } : prev));
+        setLoadingMap((prev) => ({ ...prev, [tabId]: false }));
+        setSlowLoadMap((prev) => ({ ...prev, [tabId]: false }));
+        setHybridDocMap((prev) => {
+          if (!prev[tabId]) return prev;
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+      };
+
+      try {
+        const result = await fetchHybridPageHtml(targetUrl, controller.signal, isUnfiltered);
+        if (controller.signal.aborted) return;
+        const hasRenderableContent = Boolean(
+          (result.html && result.html.trim().length > 0) || (result.feed && result.feed.items.length > 0)
+        );
+        if (!hasRenderableContent) {
+          clearHybridQuietly();
+          return;
+        }
+        const resolvedUrl = result.finalUrl || targetUrl;
+        hybridDocUrlRef.current[tabId] = resolvedUrl;
+        hybridActiveRef.current[tabId] = true;
+        setHybridActiveMap((prev) => ({ ...prev, [tabId]: true }));
+        setLoadingMap((prev) => (prev[tabId] === false ? prev : { ...prev, [tabId]: false }));
+        setLoadProgressMap((prev) => ({ ...prev, [tabId]: 100 }));
+        setHybridDocMap((prev) => ({
+          ...prev,
+          [tabId]: {
+            url: resolvedUrl,
+            title: result.title || hintTitle || getHostnameSafe(targetUrl),
+            html: result.html,
+            feed: result.feed,
+            loading: false,
+            error: null,
+            source: result.source,
+          },
+        }));
+        if (onTabMetaUpdate && result.title) {
+          onTabMetaUpdate(tabId, resolvedUrl, result.title);
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) return;
+        clearHybridQuietly();
+      }
+    },
+    [onTabMetaUpdate, safeSearchOff]
+  );
+
+  // Smooth 2px top progress bar animation + safety auto-hide (never blocks or aborts direct iframe)
   useEffect(() => {
     const isLoading = Boolean(loadingMap[activeTab.id]);
-    if (!isLoading || !isExternalWebUrl(activeTab.url) || isReaderMode) {
-      setSlowLoadMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+    if (
+      !isLoading ||
+      !isExternalWebUrl(activeTab.url) ||
+      isReaderMode ||
+      Boolean(detectSearchEngineFromUrl(activeTab.url)) ||
+      Boolean(extractYouTubeVideoId(activeTab.url))
+    ) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: true }));
-    }, 6000);
-    return () => window.clearTimeout(timer);
+
+    setLoadProgressMap((prev) => ({ ...prev, [activeTab.id]: 32 }));
+    const step1 = window.setTimeout(() => {
+      setLoadProgressMap((prev) => ({ ...prev, [activeTab.id]: 72 }));
+    }, 350);
+    const step2 = window.setTimeout(() => {
+      setLoadProgressMap((prev) => ({ ...prev, [activeTab.id]: 90 }));
+    }, 1100);
+    const safetyHide = window.setTimeout(() => {
+      setLoadProgressMap((prev) => ({ ...prev, [activeTab.id]: 100 }));
+      setLoadingMap((prev) => ({ ...prev, [activeTab.id]: false }));
+    }, 2800);
+
+    return () => {
+      window.clearTimeout(step1);
+      window.clearTimeout(step2);
+      window.clearTimeout(safetyHide);
+    };
   }, [loadingMap, activeTab.id, activeTab.url, isReaderMode, frameReloadKey]);
+
+  // Track active hybrid doc URLs in a ref so Back/Forward and navigation stay synced without re-render loops
+  const hybridActiveRef = useRef<Record<string, boolean>>({});
+  const hybridDocUrlRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    hybridActiveRef.current = hybridActiveMap;
+  }, [hybridActiveMap]);
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(hybridDocMap)) {
+      next[k] = v.url;
+    }
+    hybridDocUrlRef.current = next;
+  }, [hybridDocMap]);
+
+  // Preconnect hint, reset collapsed bar, and sync Hybrid HTML / YouTube viewer with tab URL changes
+  useEffect(() => {
+    setIsCanvasBarCollapsed(false);
+    autoReaderFallbackUrlRef.current = '';
+    setProxyFallbackMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+    setLayoutBrokenMap((prev) => {
+      if (!prev[activeTab.id]) return prev;
+      const next = { ...prev };
+      delete next[activeTab.id];
+      return next;
+    });
+    const loadedHybridUrl = hybridDocUrlRef.current[activeTab.id];
+    const isCurrentHybridActive = Boolean(hybridActiveRef.current[activeTab.id]);
+
+    if (!isExternalWebUrl(activeTab.url) || detectSearchEngineFromUrl(activeTab.url)) {
+      if (isCurrentHybridActive) {
+        hybridAbortRef.current?.abort();
+        setHybridActiveMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+      }
+      return;
+    }
+
+    // Direct YouTube Embed Mode (skip proxy & reader pre-fetch completely)
+    const ytId = extractYouTubeVideoId(activeTab.url);
+    if (ytId) {
+      if (isCurrentHybridActive) {
+        hybridAbortRef.current?.abort();
+        hybridActiveRef.current[activeTab.id] = false;
+        setHybridActiveMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+      }
+      setLoadingMap((prev) => (prev[activeTab.id] === false ? prev : { ...prev, [activeTab.id]: false }));
+      setSlowLoadMap((prev) => (prev[activeTab.id] === false ? prev : { ...prev, [activeTab.id]: false }));
+      if (!ytMetaMap[ytId]) {
+        const ytAbort = new AbortController();
+        const ytTimer = window.setTimeout(() => ytAbort.abort(), 3500);
+        fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(activeTab.url)}&format=json`, {
+          signal: ytAbort.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (!data || typeof data.title !== 'string') return;
+            setYtMetaMap((prev) => ({
+              ...prev,
+              [ytId]: {
+                title: data.title,
+                author: typeof data.author_name === 'string' ? data.author_name : undefined,
+              },
+            }));
+            onTabMetaUpdate?.(activeTab.id, activeTab.url, data.title);
+          })
+          .catch(() => {})
+          .finally(() => window.clearTimeout(ytTimer));
+        return () => {
+          window.clearTimeout(ytTimer);
+          ytAbort.abort();
+        };
+      }
+      return;
+    }
+
+    let origin = '';
+    try {
+      origin = new URL(activeTab.url).origin;
+    } catch {
+      return;
+    }
+    const existing = document.head.querySelector(`link[rel="preconnect"][data-webnova-origin="${origin}"]`);
+    if (!existing) {
+      const link = document.createElement('link');
+      link.rel = 'preconnect';
+      link.href = origin;
+      link.setAttribute('data-webnova-origin', origin);
+      document.head.appendChild(link);
+    }
+
+    let cancelled = false;
+    let readerPreAbort: AbortController | null = null;
+    let readerPreTimer: number | undefined;
+
+    const isFeed = isFeedUrl(activeTab.url);
+    const isRestricted =
+      (isFeed || isFrameRestrictedHost(activeTab.url)) && !instantEngineOverride[activeTab.id];
+    if (isRestricted) {
+      if (!isCurrentHybridActive || loadedHybridUrl !== activeTab.url) {
+        void loadHybridForTab(activeTab.id, activeTab.url, activeTab.title);
+      }
+      if (!isFeed) {
+        const cacheKey = `${activeTab.url}::${webLang}`;
+        if (!readerCacheRef.current.has(cacheKey)) {
+          readerPreAbort = new AbortController();
+          readerPreTimer = window.setTimeout(() => readerPreAbort?.abort(), 4000);
+          fetch(`/api/reader?url=${encodeURIComponent(activeTab.url)}&lang=${encodeURIComponent(webLang)}`, {
+            signal: readerPreAbort.signal,
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (cancelled || !data) return;
+              const entry = {
+                url: activeTab.url,
+                langMode: webLang,
+                title: data.title || activeTab.title,
+                description: data.description || '',
+                images: Array.isArray(data.images) ? data.images : [],
+                text: data.text || '',
+                dir: data.dir === 'ltr' || data.dir === 'rtl' ? data.dir : undefined,
+                lang: data.lang === 'en' || data.lang === 'ar' ? data.lang : undefined,
+              };
+              readerCacheRef.current.set(cacheKey, entry);
+              if (activeTab.url === entry.url) {
+                setReaderData(entry);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (readerPreTimer) window.clearTimeout(readerPreTimer);
+            });
+        }
+      }
+    } else if (isCurrentHybridActive && loadedHybridUrl !== activeTab.url) {
+      hybridAbortRef.current?.abort();
+      hybridActiveRef.current[activeTab.id] = false;
+      setHybridActiveMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+    }
+
+    return () => {
+      cancelled = true;
+      if (readerPreTimer) window.clearTimeout(readerPreTimer);
+      readerPreAbort?.abort();
+    };
+  }, [activeTab.id, activeTab.url, activeTab.title, webLang]);
+
+  // Memory Unloading: keep only active tab (and split pane) rendered DOM/HTML payloads in state;
+  // background frozen tabs keep URL/title and reload on demand (or hit the 25-entry LRU memory cache).
+  useEffect(() => {
+    const keepIds = new Set<string>([activeTab.id]);
+    if (isSplitView && secondTab?.id) keepIds.add(secondTab.id);
+
+    setHybridDocMap((prev) => {
+      const keys = Object.keys(prev);
+      if (!keys.some((k) => !keepIds.has(k))) return prev;
+      const next: typeof prev = {};
+      for (const k of keys) {
+        if (keepIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+
+    setPageMediaMap((prev) => {
+      const keys = Object.keys(prev);
+      if (!keys.some((k) => !keepIds.has(k))) return prev;
+      const next: typeof prev = {};
+      for (const k of keys) {
+        if (keepIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [activeTab.id, isSplitView, secondTab?.id]);
 
   // Listen to navigation, title, & manual-unlock updates sent by the proxied iframe bridge script
   useEffect(() => {
@@ -1197,7 +1612,8 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           return next;
         });
         setAdBlockedToast(pickedRule.label);
-        window.setTimeout(() => setAdBlockedToast(null), 3200);
+        if (adToastTimerRef.current) window.clearTimeout(adToastTimerRef.current);
+        adToastTimerRef.current = window.setTimeout(() => setAdBlockedToast(null), 3200);
       } else if (data.type === 'alaghalab-manual-unlock') {
         setManualUnlocked(true);
         try {
@@ -1267,18 +1683,54 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             ? 'Page scroll & controls unlocked'
             : 'تم فك التجميد وتمرير الموقع'
         );
-        window.setTimeout(() => setOverlayDismissToast(null), 2800);
+        if (overlayToastTimerRef.current) window.clearTimeout(overlayToastTimerRef.current);
+        overlayToastTimerRef.current = window.setTimeout(() => setOverlayDismissToast(null), 2800);
       } else if (data.type === 'alaghalab-cookie-approved' && typeof data.host === 'string' && data.host) {
         const incomingCookies =
           data.cookies && typeof data.cookies === 'object' && !Array.isArray(data.cookies)
             ? (data.cookies as Record<string, string>)
             : undefined;
         persistApprovedCookieHost(data.host, incomingCookies);
+      } else if (
+        data.type === 'webnova-hybrid-nav' &&
+        typeof data.url === 'string' &&
+        /^https?:\/\//i.test(data.url)
+      ) {
+        internalNavUrlsRef.current.add(data.url);
+        setIframeSrcMap((prev) => ({ ...prev, [activeTab.id]: data.url }));
+        onTabMetaUpdate?.(activeTab.id, data.url, typeof data.title === 'string' ? data.title : undefined, {
+          pushHistory: true,
+        });
+        void loadHybridForTab(activeTab.id, data.url, typeof data.title === 'string' ? data.title : undefined);
+      } else if (
+        data.type === 'webnova-hybrid-layout-broken'
+      ) {
+        const brokenUrl =
+          typeof data.url === 'string' && /^https?:\/\//i.test(data.url)
+            ? data.url
+            : activeTabUrlRef.current;
+        const reason: 'css' | 'spa' = data.reason === 'spa' ? 'spa' : 'css';
+        hybridActiveRef.current[activeTab.id] = false;
+        setHybridActiveMap((prev) => (prev[activeTab.id] ? { ...prev, [activeTab.id]: false } : prev));
+        setLayoutBrokenMap((prev) => ({
+          ...prev,
+          [activeTab.id]: { url: brokenUrl, reason },
+        }));
+        const useDirectLive = reason === 'spa' && !isFrameRestrictedHost(brokenUrl);
+        setProxyFallbackMap((prev) => ({ ...prev, [activeTab.id]: !useDirectLive }));
+        setLoadingMap((prev) => ({ ...prev, [activeTab.id]: true }));
+        setFrameReloadKey((k) => k + 1);
+      } else if (
+        data.type === 'webnova-scroll-dir' &&
+        (data.dir === 'up' || data.dir === 'down')
+      ) {
+        setIsCanvasBarCollapsed(data.dir === 'down');
+        onScrollDirectionChange?.(data.dir);
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [activeTab.id, onTabMetaUpdate, autoTranslateAr, browserDarkMode, adBlockEnabled, adBlacklist, adblockWhitelist, closePopupWindow, activePopupWindow, effectiveUiLang]);
+  }, [activeTab.id, onTabMetaUpdate, autoTranslateAr, browserDarkMode, adBlockEnabled, adBlacklist, adblockWhitelist, closePopupWindow, activePopupWindow, effectiveUiLang, onScrollDirectionChange, loadHybridForTab]);
 
   // Keep proxied iframe synchronized with Ad-Blocker rules, per-origin whitelist & picker mode
   useEffect(() => {
@@ -1440,16 +1892,27 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     setSlowLoadMap((prev) => ({ ...prev, [activeTab.id]: false }));
   }, [activeTab.id, activeTab.url, activeTab.historyIndex, frameReloadKey]);
 
-  // Extract clean reader mode content when Reader Mode is toggled ON for an external URL
+  // Extract clean reader mode content (with instant in-memory cache + primary images) when Reader Mode is toggled ON
   useEffect(() => {
     if (!isReaderMode || !isExternalWebUrl(activeTab.url)) {
+      return;
+    }
+    const cacheKey = `${activeTab.url}::${webLang}`;
+    const memCached = readerCacheRef.current.get(cacheKey);
+    if (memCached && !memCached.error) {
+      setReaderData(memCached);
+      setIsLoadingReader(false);
       return;
     }
     if (readerData?.url === activeTab.url && readerData.langMode === webLang && !readerData.error) return;
 
     let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
     setIsLoadingReader(true);
-    fetch(`/api/reader?url=${encodeURIComponent(activeTab.url)}&lang=${encodeURIComponent(webLang)}`)
+    fetch(`/api/reader?url=${encodeURIComponent(activeTab.url)}&lang=${encodeURIComponent(webLang)}`, {
+      signal: controller.signal,
+    })
       .then((res) => res.json().then((d) => ({ ok: res.ok, data: d })))
       .then(({ ok, data }) => {
         if (cancelled) return;
@@ -1462,14 +1925,18 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             error: data.error || t.readerErrorFallback,
           });
         } else {
-          setReaderData({
+          const entry = {
             url: activeTab.url,
             langMode: webLang,
             title: data.title || activeTab.title,
+            description: data.description || '',
+            images: Array.isArray(data.images) ? data.images : [],
             text: data.text || '',
             dir: data.dir === 'ltr' || data.dir === 'rtl' ? data.dir : undefined,
             lang: data.lang === 'en' || data.lang === 'ar' ? data.lang : undefined,
-          });
+          };
+          readerCacheRef.current.set(cacheKey, entry);
+          setReaderData(entry);
         }
       })
       .catch((err) => {
@@ -1479,17 +1946,25 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           langMode: webLang,
           title: activeTab.title,
           text: '',
-          error: err?.message || t.readerConnectError,
+          error:
+            err?.name === 'AbortError'
+              ? effectiveUiLang === 'en'
+                ? 'Page took too long. Open directly in browser tab.'
+                : 'تجاوزت الصفحة المهلة المحددة. يمكنك فتحها مباشرة في تبويب المتصفح.'
+              : err?.message || t.readerConnectError,
         });
       })
       .finally(() => {
+        window.clearTimeout(timer);
         if (!cancelled) setIsLoadingReader(false);
       });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [isReaderMode, activeTab.url, activeTab.title, webLang, readerData, t.readerErrorFallback, t.readerConnectError]);
+  }, [isReaderMode, activeTab.url, activeTab.title, webLang, readerData, t.readerErrorFallback, t.readerConnectError, effectiveUiLang]);
 
   // Translate Reader Mode content immediately into Arabic when autoTranslateAr is enabled
   useEffect(() => {
@@ -1533,18 +2008,141 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     };
   }, [isReaderMode, autoTranslateAr, readerData, translatedReaderMap]);
 
+  const runInstantEngineSearch = useCallback(
+    async (tabId: string, engineId: string, rawQuery: string) => {
+      const q = rawQuery.trim();
+      const eng = getUnifiedSearchEngine(engineId);
+      setInstantEngineOverride((prev) => ({ ...prev, [tabId]: eng.id }));
+      setInstantQueryMap((prev) => ({ ...prev, [tabId]: q }));
+      setLoadingMap((prev) => ({ ...prev, [tabId]: false }));
+      setSlowLoadMap((prev) => ({ ...prev, [tabId]: false }));
+      if (!q) {
+        setInstantResultsMap((prev) => ({
+          ...prev,
+          [tabId]: { engineId: eng.id, query: '', loading: false, error: null, items: [] },
+        }));
+        return;
+      }
+
+      const cacheKey = `${eng.id}::${q.toLowerCase()}::${effectiveUiLang}`;
+      const cached = instantSerpCacheRef.current.get(cacheKey);
+      if (cached) {
+        setInstantResultsMap((prev) => ({
+          ...prev,
+          [tabId]: { engineId: eng.id, query: q, loading: false, error: null, items: cached },
+        }));
+        return;
+      }
+
+      if (instantAbortRef.current) {
+        instantAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      instantAbortRef.current = controller;
+
+      setInstantResultsMap((prev) => ({
+        ...prev,
+        [tabId]: { engineId: eng.id, query: q, loading: true, error: null, items: [] },
+      }));
+
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/web-serp?q=${encodeURIComponent(q)}&engine=${encodeURIComponent(eng.id)}&tab=all&lang=${encodeURIComponent(effectiveUiLang)}&skipAi=1`
+          ),
+          { signal: controller.signal }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const items = Array.isArray(data?.results)
+          ? data.results.map((r: Record<string, unknown>) => ({
+              title: String(r.title || r.url || ''),
+              url: String(r.url || ''),
+              domain: String(r.domain || ''),
+              siteName: r.siteName ? String(r.siteName) : undefined,
+              snippet: String(r.snippet || ''),
+            }))
+          : [];
+        instantSerpCacheRef.current.set(cacheKey, items);
+        if (!controller.signal.aborted) {
+          setInstantResultsMap((prev) => ({
+            ...prev,
+            [tabId]: { engineId: eng.id, query: q, loading: false, error: null, items },
+          }));
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        setInstantResultsMap((prev) => ({
+          ...prev,
+          [tabId]: {
+            engineId: eng.id,
+            query: q,
+            loading: false,
+            error:
+              effectiveUiLang === 'en'
+                ? 'Could not fetch instant results right now. Try again.'
+                : 'تعذّر جلب النتائج الفورية الآن، يمكنك إعادة المحاولة.',
+            items: [],
+          },
+        }));
+      }
+    },
+    [effectiveUiLang]
+  );
+
+  // Auto-trigger instant search when a tab URL is a search engine homepage/results page (never load blocked iframe)
+  useEffect(() => {
+    const detected = detectSearchEngineFromUrl(activeTab.url);
+    if (!detected) return;
+    if (instantEngineOverride[activeTab.id]) return;
+    setLoadingMap((prev) => (prev[activeTab.id] === false ? prev : { ...prev, [activeTab.id]: false }));
+    setSlowLoadMap((prev) => (prev[activeTab.id] === false ? prev : { ...prev, [activeTab.id]: false }));
+    if (detected.query) {
+      const existing = instantResultsMap[activeTab.id];
+      if (!existing || existing.query !== detected.query || existing.engineId !== detected.engine.id) {
+        void runInstantEngineSearch(activeTab.id, detected.engine.id, detected.query);
+      }
+    } else if (instantQueryMap[activeTab.id] === undefined) {
+      setInstantQueryMap((prev) => (prev[activeTab.id] !== undefined ? prev : { ...prev, [activeTab.id]: '' }));
+    }
+  }, [activeTab.id, activeTab.url, instantEngineOverride, instantQueryMap, instantResultsMap, runInstantEngineSearch]);
+
   const handleSwitchEngine = useCallback(
-    (tab: BrowserTab, buildUrl: (q: string) => string) => {
-      const q = extractQueryFromUrl(tab.url, tab.searchQuery);
+    (tab: BrowserTab, buildUrl: (q: string) => string, engineId?: string) => {
+      const q = instantQueryMap[tab.id] || extractQueryFromUrl(tab.url, tab.searchQuery);
+      const isStandardEngine =
+        engineId === 'google' ||
+        engineId === 'bing' ||
+        engineId === 'yandex' ||
+        engineId === 'brave' ||
+        engineId === 'ddg' ||
+        engineId === 'duckduckgo' ||
+        engineId === 'wiki' ||
+        engineId === 'wikipedia';
+      if (isStandardEngine) {
+        const eng = getUnifiedSearchEngine(engineId);
+        // Optimistic instant switch — NEVER load blocked search engine homepage in iframe
+        setDismissedPreviewMap((prev) => ({ ...prev, [tab.id]: false }));
+        void runInstantEngineSearch(tab.id, eng.id, q);
+        if (onInstantSearch && !q) {
+          onInstantSearch(eng.id, '');
+        }
+        return;
+      }
       const nextUrl = buildUrl(q);
-      // Force reload into iframe since this is an explicit user button click
+      // Force reload into iframe only for Onion / non-standard gateways
+      setInstantEngineOverride((prev) => {
+        const copy = { ...prev };
+        delete copy[tab.id];
+        return copy;
+      });
       internalNavUrlsRef.current.delete(nextUrl);
       setIframeSrcMap((prev) => ({ ...prev, [tab.id]: nextUrl }));
       if (onNavigateInTab) {
         onNavigateInTab(tab.id, nextUrl);
       }
     },
-    [onNavigateInTab]
+    [onNavigateInTab, onInstantSearch, instantQueryMap, runInstantEngineSearch]
   );
 
   const renderSinglePage = (tab: BrowserTab, inSplitPane = false) => {
@@ -1579,6 +2177,16 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               effectiveVpnRegion !== 'auto' ? `&region=${encodeURIComponent(effectiveVpnRegion)}` : ''
             }${autoTranslateAr ? '&translate=ar' : ''}`
           )
+        : '';
+    const needsHttpProxy =
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:' &&
+      /^http:\/\//i.test(effectiveIframeUrl);
+    const directIframeSrc =
+      isLiveExternal && !needsPreViewNotice
+        ? proxyFallbackMap[tab.id] || needsHttpProxy
+          ? proxySrc
+          : effectiveIframeUrl
         : '';
     const isFrameLoading = Boolean(loadingMap[tab.id]) && !needsPreViewNotice;
     const isSlowLoad = Boolean(slowLoadMap[tab.id]) && !needsPreViewNotice;
@@ -1621,481 +2229,608 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     const iconBtnCls = inSplitPane ? 'h-6 min-w-6 w-6' : 'h-7 min-w-7 w-7';
     const iconCls = inSplitPane ? 'w-3 h-3' : 'w-3.5 h-3.5';
 
+    const hdrBarBg = isAppLight
+      ? 'bg-[#FFFFFF] border-[#E2E8F0] text-[#0F172A]'
+      : 'bg-[#0F172A] border-[#334155] text-[#F8FAFC]';
+    const hdrBtnCls = isAppLight
+      ? 'bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#0F172A] border-[#CBD5E1]'
+      : 'bg-[#1E293B] hover:bg-[#334155] text-[#F8FAFC] border-[#334155]';
+    const popoverSurfaceCls = isAppLight
+      ? 'bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A] shadow-2xl'
+      : 'bg-[#1E293B] border-[#334155] text-[#F8FAFC] shadow-2xl';
+    const menuItemCls = isAppLight
+      ? 'w-full px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-between gap-2 bg-[#F8FAFC] hover:bg-[#EFF6FF] text-[#0F172A] border border-[#E2E8F0] transition'
+      : 'w-full px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-between gap-2 bg-[#0F172A]/80 hover:bg-[#334155] text-[#F8FAFC] border border-[#334155] transition';
+
     return (
-      <div dir={uiDir} className="flex-1 flex flex-col h-full min-h-0 min-w-0 bg-[#0b101d] overflow-hidden">
-        {/* Compact Responsive Browser Viewport Header */}
-        <div className="bg-[#0f172a] border-b border-slate-800/90 shrink-0">
-          {/* Row 1: Unified RTL Navigation & Feature Toolbar */}
-          <div className={`flex items-center gap-1 overflow-x-auto no-scrollbar ${inSplitPane ? 'px-1.5 py-1' : 'px-2 sm:px-2.5 py-1 sm:py-1.5'}`}>
-            {/* Group 1 (Rightmost in RTL): Navigation & Quick In-Page Search / Media */}
-            <button
-              type="button"
-              disabled={!canGoBack}
-              onClick={() => {
-                if (onGoBack) onGoBack(tab.id);
-              }}
-              title={t.goBackLabel}
-              aria-label={t.goBackLabel}
-              className={`${iconBtnCls} rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700/70 disabled:opacity-30 disabled:pointer-events-none inline-flex items-center justify-center shrink-0 transition`}
-            >
-              <ArrowRight className={`${iconCls} ${uiDir === 'ltr' ? 'rotate-180' : ''}`} />
-            </button>
-            <button
-              type="button"
-              disabled={!canGoForward}
-              onClick={() => {
-                if (onGoForward) onGoForward(tab.id);
-              }}
-              title={t.goForwardLabel}
-              aria-label={t.goForwardLabel}
-              className={`${iconBtnCls} rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700/70 disabled:opacity-30 disabled:pointer-events-none inline-flex items-center justify-center shrink-0 transition`}
-            >
-              <ArrowLeft className={`${iconCls} ${uiDir === 'ltr' ? 'rotate-180' : ''}`} />
-            </button>
-            {isLiveExternal && (
+      <div
+        dir={uiDir}
+        className={`flex-1 flex flex-col h-full min-h-0 min-w-0 overflow-hidden ${
+          isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+        }`}
+      >
+        {/* Clean Minimal Single Browser Viewport Header (auto-hides on scroll down, overflow-visible for ⋮ menu) */}
+        <div
+          className={`relative z-30 shrink-0 transition-all duration-200 ease-out ${hdrBarBg} ${
+            isCanvasBarCollapsed && !inSplitPane && !showToolsPanel
+              ? 'max-h-0 overflow-hidden opacity-0 border-b-0 pointer-events-none'
+              : 'opacity-100 border-b'
+          }`}
+        >
+          {/* Single Uncluttered Row: Back, Forward, Reload, Results, Unfiltered Status, Reader Toggle, ⋮ More Menu */}
+          <div className={`flex items-center justify-between gap-1.5 ${inSplitPane ? 'px-1.5 py-1' : 'px-2.5 py-1.5'}`}>
+            <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
               <button
                 type="button"
+                disabled={!canGoBack}
                 onClick={() => {
-                  internalNavUrlsRef.current.delete(tab.url);
-                  setIframeSrcMap((prev) => ({ ...prev, [tab.id]: tab.url }));
-                  setFrameReloadKey((k) => k + 1);
-                  setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
-                  setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                  if (onGoBack) onGoBack(tab.id);
                 }}
-                className={`${iconBtnCls} rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 inline-flex items-center justify-center shrink-0 transition`}
-                title={t.reloadTooltip}
-                aria-label={t.reloadTooltip}
+                title={t.goBackLabel}
+                aria-label={t.goBackLabel}
+                className={`${iconBtnCls} rounded-lg border ${hdrBtnCls} disabled:opacity-35 disabled:pointer-events-none inline-flex items-center justify-center shrink-0 transition`}
               >
-                <RotateCw className={`${iconCls} ${isFrameLoading ? 'animate-spin text-sky-400' : ''}`} />
+                <ArrowRight className={`${iconCls} ${uiDir === 'ltr' ? 'rotate-180' : ''}`} />
               </button>
-            )}
-            {onBackToSearch && !inSplitPane && (
               <button
                 type="button"
-                onClick={onBackToSearch}
-                className={`${btnSizeCls} px-2 rounded-lg font-semibold bg-sky-600/20 hover:bg-sky-600 text-sky-200 hover:text-white border border-sky-500/40 inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap`}
-                title={t.resultsTooltip}
-              >
-                <Globe className={`${iconCls} shrink-0 sm:hidden`} />
-                <span className="hidden xs:inline sm:inline">{t.resultsBtn}</span>
-              </button>
-            )}
-            {isLiveExternal && !isReaderMode && (
-              <button
-                type="button"
-                onClick={() => setShowFindBar((v) => !v)}
-                className={`${iconBtnCls} rounded-lg border inline-flex items-center justify-center shrink-0 transition ${
-                  showFindBar
-                    ? 'bg-sky-600 border-sky-500 text-white'
-                    : 'bg-slate-800/90 border-slate-700/70 text-slate-200 hover:bg-slate-700'
-                }`}
-                title={effectiveUiLang === 'en' ? 'Find in page or quick search' : 'بحث داخل الصفحة أو بحث ويب سريع'}
-                aria-label={effectiveUiLang === 'en' ? 'Find in page or quick search' : 'بحث داخل الصفحة أو بحث ويب سريع'}
-              >
-                <Search className={iconCls} />
-              </button>
-            )}
-            {isLiveExternal && !isReaderMode && (
-              <button
-                type="button"
+                disabled={!canGoForward}
                 onClick={() => {
-                  const next = !showMediaPanel;
-                  setShowMediaPanel(next);
-                  if (next) requestMediaRescan();
+                  if (onGoForward) onGoForward(tab.id);
                 }}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  showMediaPanel
-                    ? 'bg-purple-600 border-purple-500 text-white'
-                    : 'bg-slate-800/90 border-slate-700/70 text-purple-200 hover:bg-slate-700'
-                }`}
-                title={effectiveUiLang === 'en' ? 'Browse images & videos from this page' : 'استعراض صور ومقاطع فيديو الموقع مباشرة'}
+                title={t.goForwardLabel}
+                aria-label={t.goForwardLabel}
+                className={`${iconBtnCls} rounded-lg border ${hdrBtnCls} disabled:opacity-35 disabled:pointer-events-none inline-flex items-center justify-center shrink-0 transition`}
               >
-                <ImageIcon className={`${iconCls} shrink-0`} />
-                <span className="hidden sm:inline">{effectiveUiLang === 'en' ? 'Media' : 'الوسائط'}</span>
-                {(() => {
-                  const pm = pageMediaMap[tab.id];
-                  const count = pm ? pm.images.length + pm.videos.length : 0;
-                  return count > 0 ? (
-                    <span className="px-1 py-0.5 rounded-full bg-black/30 text-[9.5px] font-mono leading-none">
-                      {count}
-                    </span>
-                  ) : null;
-                })()}
+                <ArrowLeft className={`${iconCls} ${uiDir === 'ltr' ? 'rotate-180' : ''}`} />
               </button>
-            )}
-
-            {/* Quick Video Studio Auto-Play Button */}
-            {isLiveExternal && !isReaderMode && (
-              <button
-                type="button"
-                onClick={() => {
-                  requestMediaRescan();
-                  setStudioActiveIdx(0);
-                  setStudioPlaying(true);
-                  setShowVideoStudio((v) => !v);
-                }}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  showVideoStudio
-                    ? 'bg-rose-600 border-rose-400 text-white'
-                    : 'bg-slate-800/90 border-slate-700/70 text-rose-200 hover:bg-slate-700'
-                }`}
-                title={effectiveUiLang === 'en' ? 'Video Studio Auto-Play Feed' : 'استديو الفيديو — تشغيل تلقائي أثناء التمرير'}
-              >
-                <Film className={`${iconCls} shrink-0`} />
-                <span className="hidden sm:inline">{effectiveUiLang === 'en' ? 'Studio' : 'استديو'}</span>
-                {(() => {
-                  const vCount = pageMediaMap[tab.id]?.videos?.length || 0;
-                  return vCount > 0 ? (
-                    <span className="px-1 py-0.5 rounded-full bg-rose-500/30 text-[9.5px] font-mono leading-none">
-                      {vCount}
-                    </span>
-                  ) : null;
-                })()}
-              </button>
-            )}
-
-            {/* Manual Ad-Blocker Picker & Blacklist Controls */}
-            {isLiveExternal && !isReaderMode && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setAdPickerActive((v) => !v)}
-                  className={`${btnSizeCls} px-1.5 sm:px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
-                    adPickerActive
-                      ? 'bg-rose-600 border-rose-400 text-white animate-pulse'
-                      : 'bg-slate-800/90 border-slate-700/70 text-rose-300 hover:bg-slate-700'
-                  }`}
-                  title={effectiveUiLang === 'en' ? 'Pick unwanted ad to blacklist' : 'تحديد إعلان باللمس وإدخاله في القائمة السوداء'}
-                >
-                  <Crosshair className={`${iconCls} shrink-0`} />
-                  {!inSplitPane && (
-                    <span className="hidden md:inline">{effectiveUiLang === 'en' ? 'Block Ad' : 'حظر إعلان'}</span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowBlacklistModal(true)}
-                  className={`${btnSizeCls} px-1.5 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
-                    adBlockEnabled && adBlacklist.length > 0
-                      ? 'bg-rose-950/80 border-rose-600/60 text-rose-200 hover:bg-rose-900/80'
-                      : 'bg-slate-800/90 border-slate-700/70 text-slate-300 hover:bg-slate-700'
-                  }`}
-                  title={effectiveUiLang === 'en' ? 'Ad Blacklist Manager' : 'القائمة السوداء للإعلانات'}
-                >
-                  <Ban className={`${iconCls} shrink-0`} />
-                  {adBlacklist.length > 0 && (
-                    <span className="px-1 py-0.5 rounded-full bg-rose-600/60 text-white text-[9.5px] font-mono leading-none">
-                      {adBlacklist.length}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDismissFrontOverlays}
-                  className={`${btnSizeCls} px-1.5 sm:px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap bg-amber-950/80 border-amber-600/60 text-amber-200 hover:bg-amber-800/80 hover:text-white`}
-                  title={effectiveUiLang === 'en' ? 'Close blocking overlay or popup in front of website' : 'غلق النافذة الظاهرة أمام الموقع (إعلانات/كوكيز/عوائق)'}
-                >
-                  <Layers className={`${iconCls} shrink-0`} />
-                  {!inSplitPane && (
-                    <span className="hidden sm:inline">{effectiveUiLang === 'en' ? 'Close Overlay' : 'إغلاق نافذة'}</span>
-                  )}
-                </button>
-              </>
-            )}
-
-            {/* Divider */}
-            {(isLiveExternal || onOpenVpnModal) && (
-              <span className="h-4 w-px bg-slate-700/70 shrink-0 mx-0.5" aria-hidden="true" />
-            )}
-
-            {/* Group 2 (Middle in RTL): Core Features & Display Modes */}
-            {isLiveExternal && (
-              <button
-                type="button"
-                onClick={() => handleToggleAutoTranslateAr()}
-                title={t.translateArTooltip}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  autoTranslateAr
-                    ? 'bg-sky-600 border-sky-500 text-white'
-                    : 'bg-slate-800/90 text-sky-200 border-slate-700/70 hover:bg-slate-700'
-                }`}
-              >
-                {isTranslatingReader ? (
-                  <Loader2 className={`${iconCls} shrink-0 animate-spin`} />
-                ) : (
-                  <Languages className={`${iconCls} shrink-0`} />
-                )}
-                {!inSplitPane && (
-                  <span className="hidden md:inline">{autoTranslateAr ? t.translateArActive : t.translateArBtn}</span>
-                )}
-              </button>
-            )}
-
-            {onOpenVpnModal && !inSplitPane && (
-              <button
-                type="button"
-                onClick={onOpenVpnModal}
-                title={vpnEnabled ? 'النفق المشفر المدمج (VPN) مفعّل' : 'إدارة النفق المشفر المدمج (VPN)'}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  vpnEnabled
-                    ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
-                    : 'bg-slate-800/90 text-slate-400 border-slate-700/70 hover:text-slate-200'
-                }`}
-              >
-                <ShieldCheck className={`${iconCls} shrink-0`} />
-                <span className="hidden sm:inline font-mono">VPN</span>
-              </button>
-            )}
-
-            {isLiveExternal && !inSplitPane && (
-              <button
-                type="button"
-                onClick={() => handleToggleManualUnlock()}
-                title={t.unlockTooltip}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  manualUnlocked
-                    ? 'bg-emerald-600 border-emerald-500 text-white'
-                    : 'bg-slate-800/90 text-slate-300 border-slate-700/70 hover:bg-slate-700'
-                }`}
-              >
-                {manualUnlocked ? <Unlock className={`${iconCls} shrink-0`} /> : <Lock className={`${iconCls} shrink-0`} />}
-                <span className="hidden sm:inline">{manualUnlocked ? t.unlockOn : t.unlockOff}</span>
-              </button>
-            )}
-
-            {isLiveExternal && (
-              <button
-                type="button"
-                onClick={() => handleToggleWebViewMode()}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  webViewMode === 'auto'
-                    ? 'bg-sky-700/80 border-sky-500/70 text-white'
-                    : webViewMode === 'desktop'
-                    ? 'bg-indigo-600 border-indigo-500 text-white'
-                    : 'bg-slate-800/90 text-slate-200 border-slate-700/70 hover:bg-slate-700'
-                }`}
-                title={t.webModeTooltip}
-              >
-                {paneViewMode === 'desktop' ? (
-                  <Monitor className={`${iconCls} shrink-0`} />
-                ) : (
-                  <Smartphone className={`${iconCls} shrink-0`} />
-                )}
-                {!inSplitPane && (
-                  <span className="hidden md:inline">
-                    {webViewMode === 'auto' ? t.autoView : webViewMode === 'desktop' ? t.desktopView : t.mobileView}
-                  </span>
-                )}
-              </button>
-            )}
-
-            {isLiveExternal && (
-              <button
-                type="button"
-                onClick={() => handleToggleBrowserDarkMode()}
-                title={t.darkModeTooltip}
-                className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-1 shrink-0 transition whitespace-nowrap ${
-                  browserDarkMode
-                    ? 'bg-slate-900 border-sky-500/50 text-sky-300 hover:bg-slate-800'
-                    : 'bg-amber-950/60 border-amber-700/50 text-amber-200 hover:bg-amber-900/60'
-                }`}
-              >
-                {browserDarkMode ? <Moon className={`${iconCls} shrink-0`} /> : <Sun className={`${iconCls} shrink-0`} />}
-                {!inSplitPane && (
-                  <span className="hidden sm:inline">{browserDarkMode ? t.darkModeOn : t.darkModeOff}</span>
-                )}
-              </button>
-            )}
-
-            {/* Divider */}
-            <span className="h-4 w-px bg-slate-700/70 shrink-0 mx-0.5" aria-hidden="true" />
-
-            {/* Group 3 (Leftmost in RTL): Tools Drawer & External Link */}
-            <button
-              type="button"
-              onClick={() => setShowToolsPanel((v) => !v)}
-              className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center justify-center gap-0.5 shrink-0 transition whitespace-nowrap ${
-                showToolsPanel
-                  ? 'bg-sky-600/25 border-sky-500/60 text-sky-200'
-                  : 'bg-slate-800/90 border-slate-700/70 text-slate-200 hover:bg-slate-700'
-              }`}
-              title={effectiveUiLang === 'en' ? 'Viewport tools & options' : 'أدوات العرض والمزيد'}
-            >
-              <SlidersHorizontal className={`${iconCls} shrink-0`} />
-              {showToolsPanel ? <ChevronUp className="w-3 h-3 shrink-0" /> : <ChevronDown className="w-3 h-3 shrink-0" />}
-            </button>
-
-            {isLiveExternal && !inSplitPane && (
-              <a
-                href={tab.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`${iconBtnCls} rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 inline-flex items-center justify-center shrink-0 transition`}
-                title={t.externalTooltip}
-                aria-label={t.externalTooltip}
-              >
-                <ExternalLink className={iconCls} />
-              </a>
-            )}
-          </div>
-
-          {/* Expandable Modern Tools Drawer */}
-          {showToolsPanel && (
-            <div className="px-3 py-2.5 bg-[#0b101d] border-t border-slate-800/80 flex flex-wrap items-center gap-2">
               {isLiveExternal && (
-                <span
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold whitespace-nowrap ${badgeToneCls[siteInfo.badgeTone]}`}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (hybridActiveMap[tab.id]) {
+                      void loadHybridForTab(tab.id, tab.url, tab.title);
+                      return;
+                    }
+                    internalNavUrlsRef.current.delete(tab.url);
+                    setIframeSrcMap((prev) => ({ ...prev, [tab.id]: tab.url }));
+                    setFrameReloadKey((k) => k + 1);
+                    setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                    setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                  }}
+                  className={`${iconBtnCls} rounded-lg border ${hdrBtnCls} inline-flex items-center justify-center shrink-0 transition`}
+                  title={t.reloadTooltip}
+                  aria-label={t.reloadTooltip}
                 >
-                  <span>{effectiveUiLang === 'en' ? siteInfo.labelEn : siteInfo.labelAr}</span>
-                </span>
+                  <RotateCw
+                    className={`${iconCls} ${
+                      isFrameLoading || hybridDocMap[tab.id]?.loading ? 'animate-spin text-[#2563EB]' : ''
+                    }`}
+                  />
+                </button>
               )}
-
-              {isLiveExternal && (
+              {onBackToSearch && !inSplitPane && (
+                <button
+                  type="button"
+                  onClick={onBackToSearch}
+                  className={`${btnSizeCls} px-2.5 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
+                    isAppLight
+                      ? 'bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1D4ED8] border-[#BFDBFE]'
+                      : 'bg-[#1E293B] hover:bg-[#2563EB] text-[#F8FAFC] border-[#334155]'
+                  }`}
+                  title={t.resultsTooltip}
+                >
+                  <Globe className={`${iconCls} shrink-0`} />
+                  <span>{t.resultsBtn}</span>
+                </button>
+              )}
+              {(isLiveExternal || hybridActiveMap[tab.id]) && (
                 <button
                   type="button"
                   onClick={() => handleToggleSafeSearchOff()}
                   title={t.safeSearchTooltip}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1 transition whitespace-nowrap ${
+                  className={`${btnSizeCls} px-2.5 rounded-full font-extrabold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
                     safeSearchOff
-                      ? 'bg-amber-600 border-amber-500 text-white'
-                      : 'bg-slate-800/90 text-slate-300 border-slate-700/70'
+                      ? 'bg-amber-500 hover:bg-amber-400 border-amber-400 text-[#0F172A] shadow-xs'
+                      : hdrBtnCls
                   }`}
                 >
-                  {safeSearchOff ? <ShieldOff className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                  {safeSearchOff ? <ShieldOff className={`${iconCls} shrink-0`} /> : <ShieldCheck className={`${iconCls} shrink-0`} />}
                   <span>{safeSearchOff ? t.safeSearchOffLabel : t.safeSearchOnLabel}</span>
                 </button>
               )}
-
-              {isLiveExternal && (
-                <div
-                  title={`${t.routeTooltip}${networkIps.ipv4 ? ` | IPv4: ${networkIps.ipv4}` : ''}${
-                    networkIps.ipv6 ? ` | IPv6: ${networkIps.ipv6}` : ''
-                  }`}
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/90 border border-slate-700/70 text-[11px] font-semibold text-sky-200"
-                >
-                  <Network className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <select
-                    value={routeOverride || connectionRoute}
-                    onChange={(e) => handleChangeConnectionRoute(e.target.value as ConnectionRouteId)}
-                    aria-label={t.routeTooltip}
-                    className="bg-transparent text-slate-100 outline-none cursor-pointer text-[11px] font-semibold"
-                  >
-                    <option value="auto" className="bg-slate-900 text-slate-100">
-                      {t.routeAuto}
-                    </option>
-                    <option value="ipv4" className="bg-slate-900 text-slate-100">
-                      {networkIps.ipv4 ? `${t.routeIpv4} (${networkIps.ipv4})` : t.routeIpv4}
-                    </option>
-                    <option value="ipv6" className="bg-slate-900 text-slate-100">
-                      {t.routeIpv6}
-                    </option>
-                    <option value="firefox" className="bg-slate-900 text-slate-100">
-                      {t.routeFirefox}
-                    </option>
-                    <option value="safari" className="bg-slate-900 text-slate-100">
-                      {t.routeSafari}
-                    </option>
-                  </select>
-                </div>
-              )}
-
-              <div
-                title={t.langTitle}
-                className="inline-flex items-center rounded-lg bg-slate-800/90 border border-slate-700/70 p-0.5 text-[11px] font-bold"
-              >
-                {(['auto', 'ar', 'en'] as WebDisplayLang[]).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => handleChangeWebLang(mode)}
-                    className={`px-2 py-0.5 rounded transition whitespace-nowrap ${
-                      webLang === mode ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {mode === 'auto' ? t.langAuto : mode === 'ar' ? t.langAr : t.langEn}
-                  </button>
-                ))}
-              </div>
-
-              {isLiveExternal && onSaveDownload && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const rawName = effectiveIframeUrl.split('/').pop()?.split('?')[0] || '';
-                    const ext =
-                      inferredDownloadCat === 'video' ? '.mp4' : inferredDownloadCat === 'image' ? '.jpg' : '.html';
-                    const fileName = rawName.includes('.')
-                      ? rawName.slice(0, 64)
-                      : `${getHostnameSafe(effectiveIframeUrl)}${ext}`;
-                    onSaveDownload(effectiveIframeUrl, fileName, inferredDownloadCat);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-emerald-950/80 hover:bg-emerald-800 text-emerald-200 border border-emerald-700/60 text-[11px] font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
-                  title={t.downloadTooltip}
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{t.downloadLabel}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onToggleReaderMode}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1 transition whitespace-nowrap ${
-                  isReaderMode
-                    ? 'bg-amber-950/80 text-amber-200 border-amber-700/60'
-                    : 'bg-slate-800/90 text-slate-200 border-slate-700/70 hover:text-white'
-                }`}
-                title={t.readerTooltip}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>{t.readerLabel}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const body =
-                    readerData?.url === tab.url && readerData.text ? readerData.text : tab.content.body || tab.url;
-                  onSummarize(body, tab.title);
-                }}
-                className="px-2.5 py-1 rounded-lg bg-indigo-950/80 hover:bg-indigo-900 text-indigo-200 border border-indigo-700/60 text-[11px] font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
-                title={t.summarizeTooltip}
-              >
-                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                <span>{t.summarizeLabel}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowEnginesBar((v) => !v)}
-                className="px-2.5 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700/70 text-[11px] font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>{showEnginesBar ? (effectiveUiLang === 'en' ? 'Hide Engines' : 'إخفاء المحركات') : (effectiveUiLang === 'en' ? 'Show Engines' : 'إظهار المحركات')}</span>
-              </button>
-
-              {!isLiveExternal && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const body =
-                      readerData?.url === tab.url && readerData.text ? readerData.text : tab.content.body || tab.title;
-                    onTranslate(body);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-sky-950/80 hover:bg-sky-900 text-sky-200 border border-sky-700/60 text-[11px] font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
-                  title={t.translateTooltip}
-                >
-                  <Languages className="w-3.5 h-3.5" />
-                  <span>{t.translateArBtn}</span>
-                </button>
-              )}
             </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {isLiveExternal && (
+                <button
+                  type="button"
+                  onClick={onToggleReaderMode}
+                  className={`${btnSizeCls} px-2 rounded-lg font-bold border inline-flex items-center gap-1 shrink-0 transition whitespace-nowrap ${
+                    isReaderMode
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : hdrBtnCls
+                  }`}
+                  title={isReaderMode ? t.backToLive : effectiveUiLang === 'en' ? 'Reader Mode' : 'وضع القراءة'}
+                >
+                  <BookOpen className={`${iconCls} shrink-0`} />
+                  <span className="hidden sm:inline">
+                    {isReaderMode
+                      ? effectiveUiLang === 'en' ? 'Full Web' : 'الموقع'
+                      : effectiveUiLang === 'en' ? 'Reader' : 'القراءة'}
+                  </span>
+                </button>
+              )}
+
+              {/* Clean ⋮ Page Tools & More Menu Trigger */}
+              <button
+                type="button"
+                onClick={() => setShowToolsPanel((v) => !v)}
+                className={`${iconBtnCls} rounded-lg border inline-flex items-center justify-center shrink-0 transition ${
+                  showToolsPanel ? 'bg-[#2563EB] border-[#2563EB] text-white' : hdrBtnCls
+                }`}
+                title={effectiveUiLang === 'en' ? 'Page Tools & More (⋮)' : 'أدوات الصفحة والمزيد (⋮)'}
+                aria-label={effectiveUiLang === 'en' ? 'Page Tools & More' : 'أدوات الصفحة والمزيد'}
+              >
+                <MoreVertical className={iconCls} />
+              </button>
+            </div>
+          </div>
+
+          {/* Floating Clean "⋮ Page Tools" Popup Menu */}
+          {showToolsPanel && (
+            <>
+              <div
+                className="fixed inset-0 z-30"
+                onClick={() => setShowToolsPanel(false)}
+                aria-hidden="true"
+              />
+              <div
+                dir={uiDir}
+                className={`absolute top-full mt-1 ${
+                  uiDir === 'rtl' ? 'left-2.5' : 'right-2.5'
+                } z-40 w-[min(320px,calc(100vw-1.25rem))] max-h-[75vh] overflow-y-auto rounded-2xl border p-3 space-y-2.5 ${popoverSurfaceCls}`}
+              >
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-current/10">
+                  <span className="text-xs font-extrabold">
+                    {effectiveUiLang === 'en' ? 'Page Tools' : 'أدوات الصفحة'}
+                  </span>
+                  {isLiveExternal && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${badgeToneCls[siteInfo.badgeTone]}`}
+                    >
+                      {effectiveUiLang === 'en' ? siteInfo.labelEn : siteInfo.labelAr}
+                    </span>
+                  )}
+                </div>
+
+                {/* Primary Quick Actions Grid */}
+                {isLiveExternal && !isReaderMode && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFindBar((v) => !v);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Search className="w-3.5 h-3.5 text-[#2563EB]" />
+                        <span>{effectiveUiLang === 'en' ? 'Find in page' : 'بحث بالصفحة'}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showMediaPanel;
+                        setShowMediaPanel(next);
+                        if (next) requestMediaRescan();
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ImageIcon className="w-3.5 h-3.5 text-purple-500" />
+                        <span>{effectiveUiLang === 'en' ? 'Media' : 'الوسائط'}</span>
+                      </span>
+                      {(() => {
+                        const pm = pageMediaMap[tab.id];
+                        const count = pm ? pm.images.length + pm.videos.length : 0;
+                        return count > 0 ? <span className="text-[10px] font-mono opacity-75">{count}</span> : null;
+                      })()}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        requestMediaRescan();
+                        setStudioActiveIdx(0);
+                        setStudioPlaying(true);
+                        setShowVideoStudio((v) => !v);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Film className="w-3.5 h-3.5 text-rose-500" />
+                        <span>{effectiveUiLang === 'en' ? 'Video Studio' : 'استديو الفيديو'}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleDismissFrontOverlays();
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-amber-500" />
+                        <span>{effectiveUiLang === 'en' ? 'Close Overlay' : 'إغلاق العوائق'}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdPickerActive((v) => !v);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Crosshair className="w-3.5 h-3.5 text-rose-500" />
+                        <span>{effectiveUiLang === 'en' ? 'Block Ad' : 'حظر إعلان'}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowBlacklistModal(true);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Ban className="w-3.5 h-3.5 text-rose-500" />
+                        <span>{effectiveUiLang === 'en' ? 'Blacklist' : 'القائمة السوداء'}</span>
+                      </span>
+                      {adBlacklist.length > 0 && (
+                        <span className="text-[10px] font-mono opacity-75">{adBlacklist.length}</span>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {/* Display & Privacy Toggles */}
+                <div className="space-y-1.5">
+                  {isLiveExternal && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAutoTranslateAr()}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {isTranslatingReader ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+                        ) : (
+                          <Languages className="w-3.5 h-3.5 text-[#2563EB]" />
+                        )}
+                        <span>{autoTranslateAr ? t.translateArActive : t.translateArBtn}</span>
+                      </span>
+                      <span className={`text-[10px] font-bold ${autoTranslateAr ? 'text-[#2563EB]' : 'opacity-60'}`}>
+                        {autoTranslateAr ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  )}
+
+                  {isLiveExternal && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBrowserDarkMode()}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {browserDarkMode ? <Moon className="w-3.5 h-3.5 text-sky-500" /> : <Sun className="w-3.5 h-3.5 text-amber-500" />}
+                        <span>{browserDarkMode ? t.darkModeOn : t.darkModeOff}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {isLiveExternal && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleWebViewMode()}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {paneViewMode === 'desktop' ? <Monitor className="w-3.5 h-3.5 text-indigo-500" /> : <Smartphone className="w-3.5 h-3.5 text-indigo-500" />}
+                        <span>
+                          {webViewMode === 'auto' ? t.autoView : webViewMode === 'desktop' ? t.desktopView : t.mobileView}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onOpenVpnModal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowToolsPanel(false);
+                        onOpenVpnModal();
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ShieldCheck className={`w-3.5 h-3.5 ${vpnEnabled ? 'text-emerald-500' : 'opacity-60'}`} />
+                        <span>{effectiveUiLang === 'en' ? 'Encrypted VPN Tunnel' : 'النفق المشفر VPN'}</span>
+                      </span>
+                      <span className={`text-[10px] font-mono ${vpnEnabled ? 'text-emerald-500' : 'opacity-60'}`}>
+                        {vpnEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  )}
+
+                  {isLiveExternal && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleManualUnlock()}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {manualUnlocked ? <Unlock className="w-3.5 h-3.5 text-emerald-500" /> : <Lock className="w-3.5 h-3.5 opacity-60" />}
+                        <span>{manualUnlocked ? t.unlockOn : t.unlockOff}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {isLiveExternal && !detectSearchEngineFromUrl(effectiveIframeUrl) && !extractYouTubeVideoId(effectiveIframeUrl) && (
+                    <div
+                      className={`px-2.5 py-2 rounded-lg border space-y-1.5 ${
+                        isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#0F172A]/80 border-[#334155]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+                        <span className="inline-flex items-center gap-1.5">
+                          <LayoutGrid className="w-3.5 h-3.5 text-[#2563EB]" />
+                          <span>{effectiveUiLang === 'en' ? 'Page Layout Mode' : 'وضع عرض وتنسيق الصفحة'}</span>
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isReaderMode) onToggleReaderMode();
+                            hybridActiveRef.current[tab.id] = false;
+                            setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                            setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: false }));
+                            setLayoutBrokenMap((prev) => {
+                              if (!prev[tab.id]) return prev;
+                              const next = { ...prev };
+                              delete next[tab.id];
+                              return next;
+                            });
+                            setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                            setFrameReloadKey((k) => k + 1);
+                            setShowToolsPanel(false);
+                          }}
+                          className={`px-2 py-1 rounded-md font-bold border transition ${
+                            !isReaderMode && !hybridActiveMap[tab.id] && !proxyFallbackMap[tab.id]
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : hdrBtnCls
+                          }`}
+                        >
+                          {effectiveUiLang === 'en' ? 'Direct' : 'عرض مباشر'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isReaderMode) onToggleReaderMode();
+                            hybridActiveRef.current[tab.id] = false;
+                            setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                            setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: true }));
+                            setLayoutBrokenMap((prev) => {
+                              if (!prev[tab.id]) return prev;
+                              const next = { ...prev };
+                              delete next[tab.id];
+                              return next;
+                            });
+                            setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                            setFrameReloadKey((k) => k + 1);
+                            setShowToolsPanel(false);
+                          }}
+                          className={`px-2 py-1 rounded-md font-bold border transition ${
+                            !isReaderMode && !hybridActiveMap[tab.id] && proxyFallbackMap[tab.id]
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : hdrBtnCls
+                          }`}
+                        >
+                          {effectiveUiLang === 'en' ? 'Full Style Proxy' : 'تنسيق كامل (بروكسي)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isReaderMode) onToggleReaderMode();
+                            setLayoutBrokenMap((prev) => {
+                              if (!prev[tab.id]) return prev;
+                              const next = { ...prev };
+                              delete next[tab.id];
+                              return next;
+                            });
+                            void loadHybridForTab(tab.id, effectiveIframeUrl, tab.title);
+                            setShowToolsPanel(false);
+                          }}
+                          className={`px-2 py-1 rounded-md font-bold border transition ${
+                            !isReaderMode && hybridActiveMap[tab.id]
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : hdrBtnCls
+                          }`}
+                        >
+                          {effectiveUiLang === 'en' ? 'Hybrid Render' : 'عارض مدمج'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isReaderMode) onToggleReaderMode();
+                            setShowToolsPanel(false);
+                          }}
+                          className={`px-2 py-1 rounded-md font-bold border transition ${
+                            isReaderMode
+                              ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                              : hdrBtnCls
+                          }`}
+                        >
+                          {effectiveUiLang === 'en' ? 'Reader Cards' : 'بطاقات قراءة'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Connection Route & Web Language */}
+                {isLiveExternal && (
+                  <div className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#0F172A]/80 border-[#334155]'}`}>
+                    <span className="inline-flex items-center gap-1.5 font-semibold shrink-0">
+                      <Network className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>{effectiveUiLang === 'en' ? 'Route' : 'المسار'}</span>
+                    </span>
+                    <select
+                      value={routeOverride || connectionRoute}
+                      onChange={(e) => handleChangeConnectionRoute(e.target.value as ConnectionRouteId)}
+                      aria-label={t.routeTooltip}
+                      className="bg-transparent outline-none cursor-pointer text-xs font-bold min-w-0 truncate"
+                    >
+                      <option value="auto" className={isAppLight ? 'bg-white text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'}>
+                        {t.routeAuto}
+                      </option>
+                      <option value="ipv4" className={isAppLight ? 'bg-white text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'}>
+                        {networkIps.ipv4 ? `${t.routeIpv4} (${networkIps.ipv4})` : t.routeIpv4}
+                      </option>
+                      <option value="ipv6" className={isAppLight ? 'bg-white text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'}>
+                        {t.routeIpv6}
+                      </option>
+                      <option value="firefox" className={isAppLight ? 'bg-white text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'}>
+                        {t.routeFirefox}
+                      </option>
+                      <option value="safari" className={isAppLight ? 'bg-white text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'}>
+                        {t.routeSafari}
+                      </option>
+                    </select>
+                  </div>
+                )}
+
+                <div className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 text-xs ${isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#0F172A]/80 border-[#334155]'}`}>
+                  <span className="font-semibold">{effectiveUiLang === 'en' ? 'Language' : 'لغة العرض'}</span>
+                  <div className="inline-flex items-center gap-1">
+                    {(['auto', 'ar', 'en'] as WebDisplayLang[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => handleChangeWebLang(mode)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold transition ${
+                          webLang === mode
+                            ? 'bg-[#2563EB] text-white'
+                            : isAppLight
+                            ? 'text-[#475569] hover:text-[#0F172A]'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {mode === 'auto' ? t.langAuto : mode === 'ar' ? t.langAr : t.langEn}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Summarize, Download, Engines Bar, External */}
+                <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-current/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const body =
+                        readerData?.url === tab.url && readerData.text ? readerData.text : tab.content.body || tab.url;
+                      onSummarize(body, tab.title);
+                      setShowToolsPanel(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>{t.summarizeLabel}</span>
+                    </span>
+                  </button>
+
+                  {isLiveExternal && onSaveDownload ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const rawName = effectiveIframeUrl.split('/').pop()?.split('?')[0] || '';
+                        const ext =
+                          inferredDownloadCat === 'video' ? '.mp4' : inferredDownloadCat === 'image' ? '.jpg' : '.html';
+                        const fileName = rawName.includes('.')
+                          ? rawName.slice(0, 64)
+                          : `${getHostnameSafe(effectiveIframeUrl)}${ext}`;
+                        onSaveDownload(effectiveIframeUrl, fileName, inferredDownloadCat);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Download className="w-3.5 h-3.5 text-emerald-500" />
+                        <span>{t.downloadLabel}</span>
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const body =
+                          readerData?.url === tab.url && readerData.text ? readerData.text : tab.content.body || tab.title;
+                        onTranslate(body);
+                        setShowToolsPanel(false);
+                      }}
+                      className={menuItemCls}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Languages className="w-3.5 h-3.5 text-[#2563EB]" />
+                        <span>{t.translateArBtn}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowEnginesBar((v) => !v);
+                      setShowToolsPanel(false);
+                    }}
+                    className={menuItemCls}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span>{showEnginesBar ? (effectiveUiLang === 'en' ? 'Hide Engines' : 'إخفاء المحركات') : (effectiveUiLang === 'en' ? 'Engines' : 'المحركات')}</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </>
           )}
 
           {/* Compact Dual-Mode Find-in-Page & Quick Web Search Bar */}
           {showFindBar && isLiveExternal && !isReaderMode && (
-            <div className="px-2.5 sm:px-3 py-2 border-t border-slate-800/80 bg-[#0b1222] flex flex-wrap items-center gap-2">
-              <div className="flex items-center rounded-lg bg-slate-900 border border-slate-700/80 p-0.5 text-[11px] font-semibold shrink-0">
+            <div
+              className={`px-2.5 sm:px-3 py-2 border-t flex flex-wrap items-center gap-2 ${
+                isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A]' : 'bg-[#0F172A] border-[#334155] text-[#F8FAFC]'
+              }`}
+            >
+              <div
+                className={`flex items-center rounded-lg border p-0.5 text-[11px] font-semibold shrink-0 ${
+                  isAppLight ? 'bg-[#FFFFFF] border-[#CBD5E1]' : 'bg-[#1E293B] border-[#334155]'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -2103,7 +2838,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     setFindNotFound(false);
                   }}
                   className={`px-2 py-1 rounded-md transition ${
-                    findMode === 'page' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+                    findMode === 'page'
+                      ? 'bg-[#2563EB] text-white'
+                      : isAppLight
+                      ? 'text-[#475569] hover:text-[#0F172A]'
+                      : 'text-[#CBD5E1] hover:text-white'
                   }`}
                 >
                   {effectiveUiLang === 'en' ? 'In Page' : 'داخل الصفحة'}
@@ -2115,7 +2854,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     setFindNotFound(false);
                   }}
                   className={`px-2 py-1 rounded-md transition ${
-                    findMode === 'web' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+                    findMode === 'web'
+                      ? 'bg-[#2563EB] text-white'
+                      : isAppLight
+                      ? 'text-[#475569] hover:text-[#0F172A]'
+                      : 'text-[#CBD5E1] hover:text-white'
                   }`}
                 >
                   {effectiveUiLang === 'en' ? 'Web Search' : 'بحث ويب'}
@@ -2125,7 +2868,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const q = findQuery.trim();
+                  const q = (findInputRef.current?.value ?? findQuery).trim();
                   if (!q) return;
                   if (findMode === 'page') {
                     sendPageFind(q, 'next');
@@ -2142,16 +2885,20 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                 }}
                 className="flex-1 min-w-[160px] flex items-center gap-1.5"
               >
-                <input
+                <ImeSafeInput
+                  inputRef={findInputRef}
                   type="text"
                   value={findQuery}
-                  onChange={(e) => {
-                    const v = e.target.value;
+                  onValueChange={(v) => {
                     setFindQuery(v);
                     setFindNotFound(false);
                     if (findMode === 'page' && !v.trim()) sendPageFind('', 'next');
                   }}
                   autoFocus
+                  dir="auto"
+                  lang="ar"
+                  autoComplete="off"
+                  autoCorrect="off"
                   placeholder={
                     findMode === 'page'
                       ? effectiveUiLang === 'en'
@@ -2161,21 +2908,25 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                       ? 'Search web, images, or videos...'
                       : 'ابحث في الويب أو الصور أو الفيديو...'
                   }
-                  className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-sky-500"
+                  className={`bidi-safe flex-1 min-w-0 px-3 py-1.5 rounded-lg border text-xs outline-none focus:border-[#2563EB] ${
+                    isAppLight
+                      ? 'bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A] caret-[#2563EB] placeholder-[#64748B]'
+                      : 'bg-[#1E293B] border-[#334155] text-[#F8FAFC] caret-[#60A5FA] placeholder-[#94A3B8]'
+                  }`}
                 />
 
                 {findMode === 'page' ? (
                   <>
                     <button
                       type="submit"
-                      className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold shrink-0"
+                      className="px-2.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold shrink-0"
                     >
                       {effectiveUiLang === 'en' ? 'Next' : 'التالي'}
                     </button>
                     <button
                       type="button"
                       onClick={() => sendPageFind(findQuery.trim(), 'prev')}
-                      className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold shrink-0"
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold shrink-0 ${hdrBtnCls}`}
                     >
                       {effectiveUiLang === 'en' ? 'Prev' : 'السابق'}
                     </button>
@@ -2184,7 +2935,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="submit"
-                      className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold"
+                      className="px-2.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold"
                     >
                       {effectiveUiLang === 'en' ? 'Web' : 'ويب'}
                     </button>
@@ -2202,7 +2953,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         setIframeSrcMap((prev) => ({ ...prev, [tab.id]: url }));
                         onNavigateInTab?.(tab.id, url);
                       }}
-                      className="px-2 py-1.5 rounded-lg bg-emerald-700/80 hover:bg-emerald-600 text-white text-[11px] font-bold"
+                      className="px-2 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
                     >
                       {effectiveUiLang === 'en' ? 'Images' : 'صور'}
                     </button>
@@ -2220,7 +2971,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         setIframeSrcMap((prev) => ({ ...prev, [tab.id]: url }));
                         onNavigateInTab?.(tab.id, url);
                       }}
-                      className="px-2 py-1.5 rounded-lg bg-purple-700/80 hover:bg-purple-600 text-white text-[11px] font-bold"
+                      className="px-2 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold"
                     >
                       {effectiveUiLang === 'en' ? 'Videos' : 'فيديو'}
                     </button>
@@ -2229,7 +2980,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               </form>
 
               {findNotFound && (
-                <span className="text-[11px] text-amber-300 font-medium">
+                <span className="text-[11px] text-amber-500 font-bold">
                   {effectiveUiLang === 'en' ? 'No match' : 'لا توجد مطابقة'}
                 </span>
               )}
@@ -2237,7 +2988,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               <button
                 type="button"
                 onClick={() => setShowFindBar(false)}
-                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition"
+                className={`p-1 rounded-lg transition ${isAppLight ? 'hover:bg-[#E2E8F0] text-[#475569]' : 'hover:bg-[#334155] text-[#94A3B8]'}`}
                 aria-label="إغلاق"
               >
                 <X className="w-4 h-4" />
@@ -2245,30 +2996,37 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             </div>
           )}
 
-          {/* Row 2: Clean Scrollable Engine Switcher Strip (hidden in split panes by default to maximize screen space) */}
+          {/* Optional Engine Switcher Strip (toggled from ⋮ Page Tools) */}
           {showEnginesBar && !inSplitPane && (
-            <div className="px-2 sm:px-2.5 py-1 border-t border-slate-800/60 bg-[#0d1322] flex items-center gap-1 overflow-x-auto no-scrollbar snap-x">
+            <div
+              className={`px-2.5 py-1.5 border-t flex items-center gap-1 overflow-x-auto no-scrollbar snap-x ${
+                isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#0F172A] border-[#334155]'
+              }`}
+            >
               {searchEngines
                 .filter((e) => !e.isOnion)
                 .map((engine) => {
-                  const isCurrent = tab.url.toLowerCase().includes(engine.hostMatch);
+                  const isActiveEng =
+                    (instantEngineOverride[tab.id] || detectSearchEngineFromUrl(tab.url)?.engine.id || '') ===
+                      (engine.id === 'ddg' ? 'duckduckgo' : engine.id === 'wiki' ? 'wikipedia' : engine.id) ||
+                    (!instantEngineOverride[tab.id] && tab.url.toLowerCase().includes(engine.hostMatch));
                   return (
                     <button
                       key={engine.id}
                       type="button"
-                      onClick={() => handleSwitchEngine(tab, engine.buildUrl)}
+                      onClick={() => handleSwitchEngine(tab, engine.buildUrl, engine.id)}
                       title={engine.label}
-                      className={`snap-start shrink-0 px-2 py-0.5 rounded-lg text-[10.5px] font-semibold transition border whitespace-nowrap ${
-                        isCurrent
-                          ? 'bg-sky-600 text-white border-sky-500 shadow-sm'
-                          : 'bg-slate-800/80 text-slate-300 border-slate-700/60 hover:bg-slate-700 hover:text-white'
+                      className={`snap-start shrink-0 px-2.5 py-0.5 rounded-lg text-[10.5px] font-semibold transition border whitespace-nowrap ${
+                        isActiveEng
+                          ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-xs'
+                          : hdrBtnCls
                       }`}
                     >
                       {engine.label}
                     </button>
                   );
                 })}
-              <span className="w-px h-4 bg-slate-700/70 shrink-0 mx-0.5" aria-hidden="true" />
+              <span className="w-px h-4 bg-current/15 shrink-0 mx-0.5" aria-hidden="true" />
               {searchEngines
                 .filter((e) => e.isOnion)
                 .map((engine) => {
@@ -2277,16 +3035,18 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     <button
                       key={engine.id}
                       type="button"
-                      onClick={() => handleSwitchEngine(tab, engine.buildUrl)}
+                      onClick={() => handleSwitchEngine(tab, engine.buildUrl, engine.id)}
                       title={`${engine.label} (Tor .onion)`}
                       className={`snap-start shrink-0 px-2 py-0.5 rounded-lg text-[10.5px] font-semibold transition border whitespace-nowrap inline-flex items-center gap-1 ${
                         isCurrent
-                          ? 'bg-purple-600 text-white border-purple-400 shadow-sm'
-                          : 'bg-purple-950/60 text-purple-200 border-purple-700/50 hover:bg-purple-900/80 hover:text-white'
+                          ? 'bg-purple-600 text-white border-purple-400 shadow-xs'
+                          : isAppLight
+                          ? 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                          : 'bg-purple-950/60 text-purple-200 border-purple-700/50 hover:bg-purple-900/80'
                       }`}
                     >
                       <span>{engine.label}</span>
-                      <span className="text-[9px] font-bold text-purple-300">Tor</span>
+                      <span className="text-[9px] font-bold">Tor</span>
                     </button>
                   );
                 })}
@@ -2469,130 +3229,642 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                 </button>
               </div>
             )}
-            {isFrameLoading && (
-              <>
-                <div className="absolute inset-x-0 top-0 z-20 h-0.5 bg-slate-800 overflow-hidden">
-                  <div className="h-full w-2/5 bg-sky-500 animate-pulse" />
-                </div>
-                <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 px-2 py-0.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-slate-100 text-[10px] shadow flex items-center gap-1.5 pointer-events-none">
-                  <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
-                  <span dir="auto" className="truncate max-w-[180px]">
-                    {t.loadingPrefix}{' '}
-                    <span className="font-mono text-sky-300" dir="ltr">
-                      {loadingHost}
-                    </span>
-                  </span>
-                </div>
-              </>
+            {(isFrameLoading || Boolean(hybridDocMap[tab.id]?.loading)) &&
+              !detectSearchEngineFromUrl(effectiveIframeUrl) &&
+              !extractYouTubeVideoId(effectiveIframeUrl) && (
+              <div className="absolute inset-x-0 top-0 z-40 h-[2px] bg-transparent overflow-hidden pointer-events-none">
+                <div
+                  className="h-full bg-gradient-to-l from-[#2563EB] via-sky-400 to-cyan-400 transition-all duration-300 ease-out"
+                  style={{ width: `${loadProgressMap[tab.id] ?? 32}%` }}
+                />
+              </div>
             )}
-
-            {isFrameLoading && isSlowLoad && (
-              <div className="absolute bottom-2 left-1/2 -translate-x-1/2 z-20 max-w-sm w-[90%] px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-amber-500/40 shadow-lg text-[10.5px] text-slate-100 flex items-center justify-between gap-1.5">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span className="truncate">{t.slowNotice}</span>
-                </div>
+            {layoutBrokenMap[tab.id] &&
+              !detectSearchEngineFromUrl(effectiveIframeUrl) &&
+              !extractYouTubeVideoId(effectiveIframeUrl) && (
+              <div
+                dir={uiDir}
+                className={`absolute top-1.5 inset-x-2 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-[11px] shadow-lg backdrop-blur ${
+                  isAppLight
+                    ? 'bg-white/95 border-[#CBD5E1] text-[#0F172A]'
+                    : 'bg-[#0F172A]/95 border-[#334155] text-[#F8FAFC]'
+                }`}
+              >
+                <span className="font-bold truncate">
+                  {effectiveUiLang === 'en'
+                    ? 'Switched view for full styling'
+                    : 'تم ضبط العرض لإظهار التنسيق الكامل'}
+                </span>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={() => {
-                      const nextRoute: ConnectionRouteId =
-                        effectiveRoute === 'auto'
-                          ? 'firefox'
-                          : effectiveRoute === 'firefox'
-                          ? 'ipv4'
-                          : effectiveRoute === 'ipv4'
-                          ? 'safari'
-                          : 'auto';
-                      handleChangeConnectionRoute(nextRoute);
-                      setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                      hybridActiveRef.current[tab.id] = false;
+                      setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                      setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: false }));
+                      setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                      setFrameReloadKey((k) => k + 1);
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                    className={`px-2 py-0.5 rounded-md border font-bold transition ${
+                      !proxyFallbackMap[tab.id] && !hybridActiveMap[tab.id]
+                        ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                        : hdrBtnCls
+                    }`}
                   >
-                    {effectiveUiLang === 'en' ? 'Switch Route' : 'تبديل المسار تلقائياً'}
+                    {effectiveUiLang === 'en' ? 'Direct' : 'مباشر'}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      internalNavUrlsRef.current.delete(tab.url);
-                      setIframeSrcMap((prev) => ({ ...prev, [tab.id]: tab.url }));
+                      hybridActiveRef.current[tab.id] = false;
+                      setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                      setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: true }));
+                      setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
                       setFrameReloadKey((k) => k + 1);
-                      setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 font-semibold"
+                    className={`px-2 py-0.5 rounded-md border font-bold transition ${
+                      proxyFallbackMap[tab.id] && !hybridActiveMap[tab.id]
+                        ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                        : hdrBtnCls
+                    }`}
                   >
-                    {t.retryBtn}
+                    {effectiveUiLang === 'en' ? 'Full Style' : 'تنسيق كامل'}
                   </button>
                   <button
                     type="button"
                     onClick={onToggleReaderMode}
-                    className="px-2.5 py-1 rounded-lg bg-amber-600/80 hover:bg-amber-600 text-white font-semibold"
+                    className={`px-2 py-0.5 rounded-md border font-bold transition ${hdrBtnCls}`}
                   >
-                    {t.openReaderBtn}
+                    {effectiveUiLang === 'en' ? 'Reader' : 'بطاقات قراءة'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLayoutBrokenMap((prev) => {
+                        const next = { ...prev };
+                        delete next[tab.id];
+                        return next;
+                      })
+                    }
+                    className="p-0.5 rounded hover:bg-current/10"
+                    title={effectiveUiLang === 'en' ? 'Dismiss' : 'إغلاق'}
+                    aria-label={effectiveUiLang === 'en' ? 'Dismiss' : 'إغلاق'}
+                  >
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
             )}
 
-            <div
-              className={`h-full transition-all duration-200 ${
-                browserDarkMode ? 'bg-[#0b101d]' : 'bg-white'
-              } ${
-                paneViewMode === 'mobile' && viewportWidth >= 768 && !inSplitPane
-                  ? 'w-[412px] max-w-full border-x border-slate-700 shadow-2xl'
-                  : 'w-full'
-              }`}
-            >
-              <iframe
-                ref={iframeRef}
-                key={`${tab.id}-${webLang}-${paneViewMode}-${manualUnlocked ? 'u' : 's'}-${safeSearchOff ? 'ss0' : 'ss1'}-${effectiveRoute}-${effectiveDoh}-${effectiveVpnRegion}-${vpnEnabled ? 'v1' : 'v0'}-${frameReloadKey}`}
-                src={proxySrc}
-                title={tab.title}
-                sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-presentation"
-                allow="fullscreen; autoplay; camera; microphone; display-capture; speaker-selection; clipboard-read; clipboard-write"
-                referrerPolicy="no-referrer"
-                onError={() => {
-                  setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
-                  setSlowLoadMap((prev) => ({ ...prev, [tab.id]: true }));
-                }}
-                onLoad={() => {
-                  setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
-                  setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
-                  if (iframeRef.current?.contentWindow) {
-                    try {
-                      iframeRef.current.contentWindow.postMessage(
-                        { type: 'alaghalab-dark-mode', active: browserDarkMode },
-                        '*'
-                      );
-                      iframeRef.current.contentWindow.postMessage(
-                        {
-                          type: 'alaghalab-apply-adblock',
-                          enabled: adBlockEnabled && !isHostWhitelisted(currentHostnameLower),
-                          rules: adBlacklist,
-                          whitelistedHosts: adblockWhitelist,
-                        },
-                        '*'
-                      );
-                      if (adPickerActive) {
-                        iframeRef.current.contentWindow.postMessage(
-                          { type: 'alaghalab-ad-picker', active: true },
-                          '*'
+            {/* Instant Native-like Engine Search Panel (replaces blocked Google/Yandex/Bing/Brave/DDG iframes) */}
+            {(() => {
+              const detectedEng = detectSearchEngineFromUrl(effectiveIframeUrl);
+              const activeEngId = instantEngineOverride[tab.id] || detectedEng?.engine.id || null;
+              if (!activeEngId) return null;
+              const engDef = getUnifiedSearchEngine(activeEngId);
+              const queryVal =
+                instantQueryMap[tab.id] !== undefined
+                  ? instantQueryMap[tab.id]
+                  : detectedEng?.query || '';
+              const resultState = instantResultsMap[tab.id];
+              const cleanTargetUrl = queryVal.trim() ? engDef.buildUrl(queryVal.trim(), safeSearchOff) : engDef.homeUrl;
+
+              return (
+                <div
+                  dir={uiDir}
+                  onScroll={(e) => handleScrollContainer(tab.id, e)}
+                  className={`absolute inset-0 z-30 flex flex-col overflow-y-auto ${
+                    isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+                  }`}
+                >
+                  <div className="max-w-3xl w-full mx-auto px-3 sm:px-5 py-4 space-y-4">
+                    {/* Optimistic Engine Switcher Pills */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {UNIFIED_SEARCH_ENGINES.map((eng) => {
+                        const selected = eng.id === engDef.id;
+                        return (
+                          <button
+                            key={eng.id}
+                            type="button"
+                            onClick={() => void runInstantEngineSearch(tab.id, eng.id, queryVal)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-bold border inline-flex items-center gap-1.5 transition ${
+                              selected
+                                ? isAppLight
+                                  ? 'bg-[#0F172A] text-white border-[#0F172A] shadow-xs'
+                                  : 'bg-[#2563EB] text-white border-[#2563EB] shadow-xs'
+                                : isAppLight
+                                ? 'bg-[#FFFFFF] text-[#0F172A] border-[#E2E8F0] hover:bg-[#F8FAFC]'
+                                : 'bg-[#1E293B] text-[#F8FAFC] border-[#334155] hover:bg-[#334155]'
+                            }`}
+                          >
+                            <span
+                              className="w-4 h-4 rounded-full text-white text-[9.5px] font-extrabold inline-flex items-center justify-center shrink-0"
+                              style={{ backgroundColor: eng.badgeBg }}
+                            >
+                              {eng.shortMark}
+                            </span>
+                            <span>{eng.labelAr}</span>
+                          </button>
                         );
-                      }
-                      if (autoTranslateAr) {
-                        iframeRef.current.contentWindow.postMessage(
-                          { type: 'alaghalab-translate-page', active: true, targetLang: 'ar' },
-                          '*'
-                        );
-                      }
-                    } catch {
-                      // ignore
+                      })}
+                    </div>
+
+                    {/* Ready-to-type Instant Search Form */}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const liveQ = instantInputRef.current?.value ?? queryVal;
+                        void runInstantEngineSearch(tab.id, engDef.id, liveQ);
+                      }}
+                      className={`flex items-center gap-2 border focus-within:border-[#2563EB] focus-within:ring-2 focus-within:ring-[#2563EB]/20 rounded-full px-3.5 py-2 shadow-xs ${
+                        isAppLight ? 'bg-[#FFFFFF] border-[#CBD5E1]' : 'bg-[#1E293B] border-[#334155]'
+                      }`}
+                    >
+                      <span
+                        className="w-7 h-7 rounded-full text-white text-xs font-extrabold inline-flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: engDef.badgeBg }}
+                      >
+                        {engDef.shortMark}
+                      </span>
+                      <ImeSafeInput
+                        inputRef={instantInputRef}
+                        type="text"
+                        value={queryVal}
+                        onValueChange={(nextVal) =>
+                          setInstantQueryMap((prev) => ({ ...prev, [tab.id]: nextVal }))
+                        }
+                        placeholder={`ابحث فوراً في \u2066${engDef.labelAr}\u2069...`}
+                        className={`bidi-safe flex-1 min-w-0 bg-transparent text-sm outline-none ${
+                          isAppLight
+                            ? 'text-[#0F172A] caret-[#2563EB] placeholder-[#64748B]'
+                            : 'text-[#F8FAFC] caret-[#60A5FA] placeholder-[#94A3B8]'
+                        }`}
+                        dir="auto"
+                        lang="ar"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoFocus={!queryVal}
+                        enterKeyHint="search"
+                      />
+                      <button
+                        type="submit"
+                        className="px-4 py-1.5 rounded-full bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold shrink-0 transition"
+                      >
+                        بحث
+                      </button>
+                    </form>
+
+                    {/* Status Bar */}
+                    <div className={`flex flex-wrap items-center justify-between gap-2 text-xs ${isAppLight ? 'text-[#475569]' : 'text-[#CBD5E1]'}`}>
+                      <span>
+                        نتائج فورية داخل التطبيق عبر <strong className={isAppLight ? 'text-[#0F172A]' : 'text-[#F8FAFC]'}>{engDef.labelAr}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const liveQ = instantInputRef.current?.value ?? queryVal;
+                          void runInstantEngineSearch(tab.id, engDef.id, liveQ);
+                        }}
+                        className={`inline-flex items-center gap-1 px-3 py-1 rounded-full border font-bold transition ${
+                          isAppLight
+                            ? 'bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A] hover:bg-[#EFF6FF] hover:text-[#2563EB]'
+                            : 'bg-[#1E293B] border-[#334155] text-[#F8FAFC] hover:bg-[#334155]'
+                        }`}
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                        <span>تحديث النتائج</span>
+                      </button>
+                    </div>
+
+                    {/* Instant Native-like Cards */}
+                    {resultState?.loading ? (
+                      <div className="space-y-2.5">
+                        {[1, 2, 3, 4].map((n) => (
+                          <div
+                            key={n}
+                            className={`p-4 rounded-xl border animate-pulse space-y-2 ${
+                              isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                            }`}
+                          >
+                            <div className={`h-3 w-28 rounded ${isAppLight ? 'bg-slate-200' : 'bg-slate-700'}`} />
+                            <div className={`h-4 w-3/4 rounded ${isAppLight ? 'bg-slate-200' : 'bg-slate-700'}`} />
+                            <div className={`h-3 w-full rounded ${isAppLight ? 'bg-slate-100' : 'bg-slate-800'}`} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : resultState?.error ? (
+                      <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-sm flex flex-wrap items-center justify-between gap-2">
+                        <span>{resultState.error}</span>
+                        <button
+                          type="button"
+                          onClick={() => void runInstantEngineSearch(tab.id, engDef.id, queryVal)}
+                          className="px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold inline-flex items-center gap-1 transition"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                          <span>إعادة المحاولة</span>
+                        </button>
+                      </div>
+                    ) : resultState && resultState.items.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {resultState.items.map((item, idx) => {
+                          const openItemInApp = () => {
+                            setInstantEngineOverride((prev) => {
+                              const copy = { ...prev };
+                              delete copy[tab.id];
+                              return copy;
+                            });
+                            setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: false }));
+                            setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                            setIframeSrcMap((prev) => ({ ...prev, [tab.id]: item.url }));
+                            onNavigateInTab?.(tab.id, item.url, item.title);
+                            if (extractYouTubeVideoId(item.url)) {
+                              setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
+                              setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                            } else {
+                              setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                              setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                              if (isFrameRestrictedHost(item.url) || isFeedUrl(item.url)) {
+                                void loadHybridForTab(tab.id, item.url, item.title);
+                              }
+                            }
+                          };
+                          return (
+                            <div
+                              key={`${item.url}-${idx}`}
+                              onClick={openItemInApp}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  openItemInApp();
+                                }
+                              }}
+                              className={`p-4 rounded-xl border hover:border-[#2563EB] hover:shadow-sm cursor-pointer transition space-y-1.5 ${
+                                isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                              }`}
+                            >
+                              <div className={`flex items-center justify-between gap-2 text-[11.5px] ${isAppLight ? 'text-[#475569]' : 'text-[#CBD5E1]'}`}>
+                                <span dir="ltr" className="truncate font-mono text-emerald-500 font-semibold">
+                                  {item.siteName || item.domain}
+                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openItemInApp();
+                                    }}
+                                    className="px-2.5 py-0.5 rounded-md bg-[#2563EB]/15 hover:bg-[#2563EB] text-[#2563EB] hover:text-white text-[11px] font-bold transition"
+                                  >
+                                    عرض هنا
+                                  </button>
+                                </div>
+                              </div>
+                              <p className={`text-[15px] font-bold hover:underline leading-snug ${isAppLight ? 'text-[#1D4ED8]' : 'text-[#60A5FA]'}`}>
+                                {item.title}
+                              </p>
+                              {item.snippet && (
+                                <p className={`text-[13px] leading-relaxed line-clamp-2 ${isAppLight ? 'text-[#475569]' : 'text-[#CBD5E1]'}`}>
+                                  {item.snippet}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div
+                        className={`p-8 rounded-2xl border text-center space-y-2 ${
+                          isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                        }`}
+                      >
+                        <p className="text-sm font-bold">
+                          اكتب عبارة بحث بالأعلى للحصول على نتائج فورية عبر {engDef.labelAr}
+                        </p>
+                        <p className={`text-xs ${isAppLight ? 'text-[#475569]' : 'text-[#94A3B8]'}`}>
+                          يتم عرض النتائج في بطاقات سريعة بدلاً من فتح صفحة المحرك داخل إطار محجوب.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Hybrid In-App HTML Injection Viewer (renders silently ONLY once ready; never shows center loading or reader overlays) */}
+            {!instantEngineOverride[tab.id] &&
+              !detectSearchEngineFromUrl(effectiveIframeUrl) &&
+              hybridActiveMap[tab.id] && (() => {
+                const hDoc = hybridDocMap[tab.id];
+                if (!hDoc || hDoc.loading) return null;
+                if (hDoc.feed && hDoc.feed.items.length > 0) {
+                  const feed = hDoc.feed;
+                  const openArticleInApp = (artUrl: string, artTitle: string) => {
+                    internalNavUrlsRef.current.add(artUrl);
+                    setHybridActiveMap((prev) => ({ ...prev, [tab.id]: false }));
+                    setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: false }));
+                    setLoadingMap((prev) => ({ ...prev, [tab.id]: true }));
+                    setIframeSrcMap((prev) => ({ ...prev, [tab.id]: artUrl }));
+                    onTabMetaUpdate?.(tab.id, artUrl, artTitle, { pushHistory: true });
+                    if (isFrameRestrictedHost(artUrl) || isFeedUrl(artUrl)) {
+                      void loadHybridForTab(tab.id, artUrl, artTitle);
                     }
+                  };
+                  return (
+                    <div
+                      dir={uiDir}
+                      onScroll={(e) => handleScrollContainer(tab.id, e)}
+                      className={`absolute inset-0 z-20 overflow-y-auto ${
+                        isAppLight ? 'bg-[#F8FAFC] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+                      }`}
+                    >
+                      <div
+                        className={`sticky top-0 z-10 backdrop-blur border-b px-4 py-3 flex items-center justify-between gap-3 ${
+                          isAppLight ? 'bg-white/95 border-[#E2E8F0]' : 'bg-[#1E293B]/95 border-[#334155]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#2563EB]/15 border border-[#2563EB]/30 text-[#2563EB] flex items-center justify-center shrink-0">
+                            <Globe className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <h2 className="text-sm font-extrabold truncate">
+                              {feed.feedTitle || loadingHost}
+                            </h2>
+                            <p className={`text-[11px] truncate font-mono ${isAppLight ? 'text-[#64748B]' : 'text-[#94A3B8]'}`} dir="ltr">
+                              {loadingHost}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="px-2.5 py-1 rounded-full bg-[#2563EB]/15 text-[#2563EB] text-[11px] font-bold">
+                            {feed.items.length} {effectiveUiLang === 'en' ? 'articles' : 'مقال'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void loadHybridForTab(tab.id, effectiveIframeUrl, tab.title)}
+                            title={effectiveUiLang === 'en' ? 'Refresh feed' : 'تحديث الخلاصة'}
+                            className={`p-2 rounded-full transition ${
+                              isAppLight ? 'bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#0F172A]' : 'bg-[#0F172A] hover:bg-[#334155] text-[#F8FAFC]'
+                            }`}
+                          >
+                            <RotateCw className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-w-3xl mx-auto p-3 sm:p-4 space-y-2.5">
+                        {feed.items.map((art) => (
+                          <div
+                            key={art.id}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => openArticleInApp(art.url, art.title)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openArticleInApp(art.url, art.title);
+                              }
+                            }}
+                            className={`p-3.5 sm:p-4 rounded-2xl border hover:border-[#2563EB] hover:shadow-md transition cursor-pointer space-y-2 ${
+                              isAppLight ? 'bg-[#FFFFFF] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span className="px-2 py-0.5 rounded-full bg-[#2563EB]/15 text-[#2563EB] font-bold truncate max-w-[200px]">
+                                  {art.source}
+                                </span>
+                                {art.pubDate && (
+                                  <span className={`inline-flex items-center gap-1 ${isAppLight ? 'text-[#64748B]' : 'text-[#94A3B8]'}`}>
+                                    <Clock className="w-3 h-3" />
+                                    <span>{art.pubDate}</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-[15px] font-bold leading-snug">
+                              {art.title}
+                            </p>
+                            {art.summary && (
+                              <p className={`text-[13px] leading-relaxed line-clamp-2 ${isAppLight ? 'text-[#475569]' : 'text-[#CBD5E1]'}`}>
+                                {art.summary}
+                              </p>
+                            )}
+                            <div className="pt-1 flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openArticleInApp(art.url, art.title);
+                                }}
+                                className="px-3.5 py-1.5 rounded-full bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                              >
+                                <BookOpen className="w-3.5 h-3.5" />
+                                <span>{effectiveUiLang === 'en' ? 'Read in app' : 'اقرأ داخل التطبيق'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
+                if (!hDoc.html) return null;
+                return (
+                  <div className="absolute inset-0 z-20 w-full h-full bg-white">
+                    <iframe
+                      key={`hybrid-${tab.id}-${hDoc.url}-${safeSearchOff ? 'u1' : 'u0'}`}
+                      srcDoc={hDoc.html}
+                      loading="eager"
+                      title={hDoc.title || tab.title}
+                      sandbox="allow-scripts allow-forms"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full border-0 bg-white opacity-100"
+                    />
+                  </div>
+                );
+              })()}
+
+            {/* Direct Native YouTube In-App Player (youtube-nocookie.com/embed/{VIDEO_ID}?autoplay=1) */}
+            {!instantEngineOverride[tab.id] &&
+              !detectSearchEngineFromUrl(effectiveIframeUrl) &&
+              (() => {
+                const ytId = extractYouTubeVideoId(effectiveIframeUrl);
+                if (!ytId) return null;
+                const ytMeta = ytMetaMap[ytId];
+                const videoTitle = ytMeta?.title || tab.title || 'YouTube Video';
+                return (
+                  <div
+                    dir={uiDir}
+                    onScroll={(e) => handleScrollContainer(tab.id, e)}
+                    className={`absolute inset-0 z-20 overflow-y-auto ${
+                      isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+                    }`}
+                  >
+                    <div className="max-w-4xl mx-auto p-3 sm:p-5 space-y-4">
+                      <div className="w-full aspect-video rounded-2xl overflow-hidden bg-black shadow-xl border border-[#334155]">
+                        <iframe
+                          key={`yt-direct-${ytId}`}
+                          src={`https://www.youtube.com/embed/${encodeURIComponent(ytId)}?playsinline=1&rel=0&modestbranding=1&autoplay=1`}
+                          title={videoTitle}
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                          allowFullScreen
+                          referrerPolicy="strict-origin-when-cross-origin"
+                          className="w-full h-full border-0"
+                        />
+                      </div>
+
+                      <div
+                        className={`p-4 rounded-2xl border space-y-3 ${
+                          isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <h1 className="text-base sm:text-lg font-extrabold leading-snug" dir="auto">
+                              {videoTitle}
+                            </h1>
+                            <div className={`flex flex-wrap items-center gap-2 text-xs ${isAppLight ? 'text-[#475569]' : 'text-[#94A3B8]'}`}>
+                              {ytMeta?.author && (
+                                <span className="font-bold text-[#2563EB]">{ytMeta.author}</span>
+                              )}
+                              <span dir="ltr" className="font-mono opacity-80">
+                                youtube-nocookie.com • {ytId}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {onBackToSearch && (
+                            <button
+                              type="button"
+                              onClick={onBackToSearch}
+                              className="px-3.5 py-1.5 rounded-full bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                            >
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>{t.resultsBtn}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onSummarize(`${videoTitle}\n${effectiveIframeUrl}`, videoTitle)}
+                            className={`px-3.5 py-1.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                              isAppLight
+                                ? 'bg-white hover:bg-[#EFF6FF] border-[#CBD5E1] text-[#0F172A]'
+                                : 'bg-[#0F172A] hover:bg-[#334155] border-[#334155] text-[#F8FAFC]'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                            <span>{t.summarizeLabel}</span>
+                          </button>
+                          {onSaveDownload && (
+                            <button
+                              type="button"
+                              onClick={() => onSaveDownload(effectiveIframeUrl, `${videoTitle.slice(0, 48)}.mp4`, 'video')}
+                              className={`px-3.5 py-1.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                                isAppLight
+                                  ? 'bg-white hover:bg-emerald-50 border-[#CBD5E1] text-emerald-700'
+                                  : 'bg-[#0F172A] hover:bg-[#334155] border-[#334155] text-emerald-400'
+                              }`}
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>{t.downloadLabel}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {!instantEngineOverride[tab.id] &&
+              !detectSearchEngineFromUrl(effectiveIframeUrl) &&
+              !extractYouTubeVideoId(effectiveIframeUrl) &&
+              !(
+                hybridActiveMap[tab.id] &&
+                hybridDocMap[tab.id] &&
+                !hybridDocMap[tab.id].loading &&
+                ((hybridDocMap[tab.id].html && hybridDocMap[tab.id].html.trim().length > 0) ||
+                  (hybridDocMap[tab.id].feed && hybridDocMap[tab.id].feed!.items.length > 0))
+              ) && (
+              <div
+                className={`h-full transition-all duration-200 ${
+                  browserDarkMode ? 'bg-[#0b101d]' : 'bg-white'
+                } ${
+                  paneViewMode === 'mobile' && viewportWidth >= 768 && !inSplitPane
+                    ? 'w-[412px] max-w-full border-x border-slate-700 shadow-2xl mx-auto'
+                    : 'w-full'
+                }`}
+              >
+                <iframe
+                  ref={iframeRef}
+                  key={`${tab.id}-${proxyFallbackMap[tab.id] ? 'px' : 'dr'}-${webLang}-${paneViewMode}-${manualUnlocked ? 'u' : 's'}-${safeSearchOff ? 'ss0' : 'ss1'}-${effectiveRoute}-${effectiveDoh}-${effectiveVpnRegion}-${vpnEnabled ? 'v1' : 'v0'}-${frameReloadKey}`}
+                  src={
+                    !tab.isSleeping && (tab.id === activeTab.id || (isSplitView && tab.id === secondTab?.id))
+                      ? directIframeSrc
+                      : 'about:blank'
                   }
-                }}
-                className={`w-full h-full border-0 ${browserDarkMode ? 'bg-[#0b101d]' : 'bg-white'}`}
-              />
-            </div>
+                  loading="eager"
+                  title={tab.title}
+                  sandbox={
+                    safeSearchOff
+                      ? 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation'
+                      : 'allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-presentation'
+                  }
+                  allow="fullscreen; autoplay; encrypted-media; picture-in-picture; camera; microphone; display-capture; speaker-selection; clipboard-read; clipboard-write"
+                  referrerPolicy="no-referrer"
+                  onError={() => {
+                    setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
+                    if (!proxyFallbackMap[tab.id]) {
+                      setProxyFallbackMap((prev) => ({ ...prev, [tab.id]: true }));
+                    }
+                    if (layoutBrokenMap[tab.id]?.url !== effectiveIframeUrl) {
+                      void loadHybridForTab(tab.id, effectiveIframeUrl, tab.title);
+                    }
+                  }}
+                  onLoad={() => {
+                    setLoadProgressMap((prev) => ({ ...prev, [tab.id]: 100 }));
+                    setLoadingMap((prev) => ({ ...prev, [tab.id]: false }));
+                    setSlowLoadMap((prev) => ({ ...prev, [tab.id]: false }));
+                    if (iframeRef.current?.contentWindow) {
+                      try {
+                        iframeRef.current.contentWindow.postMessage(
+                          { type: 'alaghalab-dark-mode', active: browserDarkMode },
+                          '*'
+                        );
+                        iframeRef.current.contentWindow.postMessage(
+                          {
+                            type: 'alaghalab-apply-adblock',
+                            enabled: adBlockEnabled && !isHostWhitelisted(currentHostnameLower),
+                            rules: adBlacklist,
+                            whitelistedHosts: adblockWhitelist,
+                          },
+                          '*'
+                        );
+                        if (adPickerActive) {
+                          iframeRef.current.contentWindow.postMessage(
+                            { type: 'alaghalab-ad-picker', active: true },
+                            '*'
+                          );
+                        }
+                        if (autoTranslateAr) {
+                          iframeRef.current.contentWindow.postMessage(
+                            { type: 'alaghalab-translate-page', active: true, targetLang: 'ar' },
+                            '*'
+                          );
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
+                  className={`w-full h-full border-0 ${browserDarkMode ? 'bg-[#0b101d]' : 'bg-white'}`}
+                />
+              </div>
+            )}
 
             {/* Live In-Site Media Gallery Drawer (images & videos extracted directly from the active site) */}
             {showMediaPanel && (() => {
@@ -2676,12 +3948,16 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         {effectiveUiLang === 'en' ? 'Videos' : 'فيديو'} ({pm.videos.length})
                       </button>
                     </div>
-                    <input
+                    <ImeSafeInput
                       type="text"
                       value={mediaFilter}
-                      onChange={(e) => setMediaFilter(e.target.value)}
+                      onValueChange={(nextVal) => setMediaFilter(nextVal)}
+                      dir="auto"
+                      lang="ar"
+                      autoComplete="off"
+                      autoCorrect="off"
                       placeholder={effectiveUiLang === 'en' ? 'Filter images/videos...' : 'تصفية الصور والفيديوهات...'}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11.5px] text-slate-100 placeholder-slate-500 outline-none focus:border-purple-500"
+                      className="bidi-safe w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11.5px] text-slate-100 caret-purple-400 placeholder-slate-500 outline-none focus:border-purple-500"
                     />
                   </div>
 
@@ -2937,10 +4213,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                               ) : isFocused && studioPlaying ? (
                                 vid.youtubeId ? (
                                   <iframe
-                                    src={`https://www.youtube.com/embed/${encodeURIComponent(vid.youtubeId)}?autoplay=1&mute=${studioMuted ? 1 : 0}&rel=0`}
+                                    src={`https://www.youtube.com/embed/${encodeURIComponent(vid.youtubeId)}?playsinline=1&rel=0&modestbranding=1&autoplay=1&mute=${studioMuted ? 1 : 0}`}
                                     title={vid.title || 'YouTube'}
-                                    allow="autoplay; fullscreen; picture-in-picture"
+                                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                                     allowFullScreen
+                                    referrerPolicy="strict-origin-when-cross-origin"
                                     className="w-full h-full border-0"
                                   />
                                 ) : /player\.vimeo\.com\/video\//i.test(vid.url) ? (
@@ -3094,7 +4371,8 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         onClick={() => {
                           navigator.clipboard?.writeText(current.url).catch(() => {});
                           setCopiedMediaUrl(true);
-                          setTimeout(() => setCopiedMediaUrl(false), 1600);
+                          if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+                          copiedTimerRef.current = window.setTimeout(() => setCopiedMediaUrl(false), 1600);
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold inline-flex items-center gap-1"
                       >
@@ -3119,15 +4397,6 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                           <span className="hidden sm:inline">{effectiveUiLang === 'en' ? 'Download' : 'تنزيل'}</span>
                         </button>
                       )}
-                      <a
-                        href={current.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700"
-                        title={t.openExternalBtn}
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
                       <button
                         type="button"
                         onClick={() => setActiveLightbox(null)}
@@ -3175,10 +4444,11 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     {isVid ? (
                       current.youtubeId ? (
                         <iframe
-                          src={`https://www.youtube.com/embed/${encodeURIComponent(current.youtubeId)}?autoplay=1&rel=0`}
+                          src={`https://www.youtube.com/embed/${encodeURIComponent(current.youtubeId)}?playsinline=1&rel=0&modestbranding=1&autoplay=1`}
                           title={current.title || 'YouTube Video'}
-                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                           allowFullScreen
+                          referrerPolicy="strict-origin-when-cross-origin"
                           className="w-full max-w-4xl aspect-video rounded-xl border-0 bg-black"
                         />
                       ) : /player\.vimeo\.com\/video\//i.test(current.url) ? (
@@ -3331,35 +4601,60 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
             const showWeb = relatedTab === 'all' || relatedTab === 'web';
             const totalCount = relImages.length + relVideos.length + relWeb.length;
 
+            if (isRelatedBarHidden) {
+              return (
+                <div className="shrink-0 flex justify-end px-2 py-1 bg-transparent z-10" dir={uiDir}>
+                  <button
+                    type="button"
+                    onClick={() => setIsRelatedBarHidden(false)}
+                    className="px-2.5 py-1 rounded-full bg-[#0b1120] border border-[#334155] text-[10.5px] font-bold inline-flex items-center gap-1 shadow-md hover:bg-[#1E293B] transition"
+                    style={{ color: '#FFFFFF' }}
+                  >
+                    <Sparkles className="w-3 h-3 text-[#38BDF8]" />
+                    <span style={{ color: '#FFFFFF' }}>
+                      {effectiveUiLang === 'en' ? 'Related ▲' : 'مشابهة ▲'}
+                    </span>
+                  </button>
+                </div>
+              );
+            }
+
             return (
               <div
                 className="shrink-0 bg-[#0b1120] border-t border-slate-800/90 flex flex-col z-10"
                 dir={uiDir}
               >
-                {/* Compact Toggle Strip */}
-                <div className={`${inSplitPane ? 'h-7 px-2' : 'h-8 px-2.5 sm:px-3'} flex items-center justify-between gap-2`}>
+                {/* Compact Toggle Strip — Forced Crisp White Text on Dark Bar */}
+                <div className={`${inSplitPane ? 'h-8 px-2' : 'h-9 px-2.5 sm:px-3'} flex items-center justify-between gap-2 bg-[#0b1120]`}>
                   <button
                     type="button"
                     onClick={() => setShowRelatedBar((v) => !v)}
-                    className="flex items-center gap-1.5 text-[11px] font-bold text-slate-100 hover:text-sky-300 transition min-w-0"
+                    className="flex items-center gap-1.5 text-[11px] font-bold text-[#FFFFFF]! hover:text-[#7DD3FC]! transition min-w-0"
+                    style={{ color: '#FFFFFF' }}
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span className="truncate">
+                    <Sparkles className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                    <span className="truncate text-[#FFFFFF] font-bold" style={{ color: '#FFFFFF' }}>
                       {effectiveUiLang === 'en' ? 'Similar & Related' : 'مشابهة وذات صلة'}
                     </span>
                     {relQuery && (
-                      <span className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-slate-800/90 text-[10px] font-normal text-slate-300 truncate max-w-[160px]">
+                      <span
+                        className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-[#1E293B] text-[10px] font-medium truncate max-w-[160px]"
+                        style={{ color: '#F1F5F9' }}
+                      >
                         {relQuery}
                       </span>
                     )}
                     {totalCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 text-[10px] font-mono">
+                      <span
+                        className="px-1.5 py-0.5 rounded-full bg-[#0284C7] text-[10px] font-mono font-bold"
+                        style={{ color: '#FFFFFF' }}
+                      >
                         {totalCount}
                       </span>
                     )}
                   </button>
 
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {(['images', 'videos', 'web'] as const).map((k) => {
                       const active = showRelatedBar && relatedTab === k;
                       const label =
@@ -3376,11 +4671,12 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                             setRelatedTab(k);
                             if (!showRelatedBar) setShowRelatedBar(true);
                           }}
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition ${
+                          className={`px-2.5 py-0.5 rounded-md text-[10.5px] font-bold transition border ${
                             active
-                              ? 'bg-sky-600 text-white'
-                              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white'
+                              ? 'bg-[#0284C7] border-[#38BDF8] hover:bg-[#0369A1]'
+                              : 'bg-[#1E293B] border-[#334155] hover:bg-[#334155]'
                           }`}
+                          style={{ color: '#FFFFFF' }}
                         >
                           {label}
                         </button>
@@ -3389,7 +4685,8 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowRelatedBar((v) => !v)}
-                      className="p-1 rounded-md hover:bg-slate-800 text-slate-300 hover:text-white transition"
+                      className="p-1 rounded-md bg-[#1E293B] hover:bg-[#334155] transition"
+                      style={{ color: '#FFFFFF' }}
                       aria-label={showRelatedBar ? 'إخفاء المشابهة' : 'عرض المشابهة'}
                     >
                       {showRelatedBar ? (
@@ -3397,6 +4694,19 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                       ) : (
                         <ChevronUp className="w-3.5 h-3.5" />
                       )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRelatedBar(false);
+                        setIsRelatedBarHidden(true);
+                      }}
+                      className="p-1 rounded-md bg-[#1E293B] hover:bg-rose-600 transition"
+                      style={{ color: '#FFFFFF' }}
+                      aria-label={effectiveUiLang === 'en' ? 'Hide bar' : 'إخفاء الشريط بالكامل'}
+                      title={effectiveUiLang === 'en' ? 'Hide bar' : 'إخفاء الشريط بالكامل'}
+                    >
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -3600,16 +4910,31 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           })()}
           </div>
         ) : isLiveExternal && isReaderMode ? (
-          <div className="flex-1 overflow-y-auto p-4 md:p-8 select-text">
+          <div
+            onScroll={(e) => handleScrollContainer(tab.id, e)}
+            className={`flex-1 overflow-y-auto p-4 md:p-8 select-text ${
+              isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+            }`}
+          >
             <div className="max-w-3xl mx-auto space-y-4">
-              <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-800/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+              <div
+                className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                  isAppLight
+                    ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A]'
+                    : 'bg-[#1E293B] border-[#334155] text-[#F8FAFC]'
+                }`}
+              >
                 <div className="flex items-center gap-2">
-                  <BookOpen className="w-4 h-4 text-amber-400 shrink-0" />
+                  <BookOpen className="w-4 h-4 text-[#2563EB] shrink-0" />
                   <span>{t.readerBanner}</span>
                 </div>
                 <div className="flex items-center gap-2">
                   {/* Manual RTL / LTR / Auto Reader Direction Toggle */}
-                  <div className="flex items-center rounded-lg bg-slate-900/80 border border-amber-800/40 p-0.5 text-[10px] font-bold">
+                  <div
+                    className={`flex items-center rounded-lg border p-0.5 text-[10px] font-bold ${
+                      isAppLight ? 'bg-white border-[#CBD5E1]' : 'bg-[#0F172A] border-[#334155]'
+                    }`}
+                  >
                     {(['auto', 'rtl', 'ltr'] as ReaderDirOverride[]).map((d) => (
                       <button
                         key={d}
@@ -3617,8 +4942,10 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                         onClick={() => setReaderDirOverride(d)}
                         className={`px-1.5 py-0.5 rounded uppercase transition ${
                           readerDirOverride === d
-                            ? 'bg-amber-600 text-white'
-                            : 'text-amber-200/80 hover:text-white'
+                            ? 'bg-[#2563EB] text-white'
+                            : isAppLight
+                            ? 'text-[#475569] hover:text-[#0F172A]'
+                            : 'text-[#CBD5E1] hover:text-white'
                         }`}
                       >
                         {d === 'auto' ? t.langAuto : d}
@@ -3630,14 +4957,14 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                     <button
                       type="button"
                       onClick={() => setFontSize((f) => Math.min(f + 2, 24))}
-                      className="p-1 hover:bg-amber-900/40 rounded"
+                      className="p-1 hover:bg-[#2563EB]/15 rounded"
                     >
                       <ZoomIn className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => setFontSize((f) => Math.max(f - 2, 12))}
-                      className="p-1 hover:bg-amber-900/40 rounded"
+                      className="p-1 hover:bg-[#2563EB]/15 rounded"
                     >
                       <ZoomOut className="w-3.5 h-3.5" />
                     </button>
@@ -3646,36 +4973,42 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               </div>
 
               {isLoadingReader ? (
-                <div className="py-12 flex flex-col items-center gap-2 text-slate-400 text-sm">
-                  <Loader2 className="w-6 h-6 animate-spin text-sky-400" />
+                <div className="py-12 flex flex-col items-center gap-2 text-sm opacity-75">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#2563EB]" />
                   <span>{t.readerLoading}</span>
                 </div>
               ) : readerData?.error ? (
-                <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/50 text-rose-200 text-xs space-y-3">
-                  <p>{readerData.error}</p>
-                  <div className="flex flex-wrap gap-2">
+                <div
+                  className={`p-5 rounded-2xl border space-y-3 ${
+                    isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                  }`}
+                >
+                  <h2 className="text-base font-extrabold leading-snug" dir="auto">
+                    {tab.title || loadingHost}
+                  </h2>
+                  <p className={`text-xs font-mono break-all ${isAppLight ? 'text-[#475569]' : 'text-[#94A3B8]'}`} dir="ltr">
+                    {tab.url}
+                  </p>
+                  {tab.content?.body && (
+                    <p className="text-sm leading-relaxed whitespace-pre-line" dir="auto">
+                      {tab.content.body}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => setReaderData(null)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-100 hover:bg-slate-700"
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-bold ${hdrBtnCls}`}
                     >
                       {t.retryBtn}
                     </button>
                     <button
                       type="button"
                       onClick={onToggleReaderMode}
-                      className="px-3 py-1.5 rounded-lg bg-sky-700 text-white hover:bg-sky-600"
+                      className="px-3 py-1.5 rounded-lg bg-[#2563EB] text-white hover:bg-[#1D4ED8] text-xs font-bold"
                     >
                       {t.backToLive}
                     </button>
-                    <a
-                      href={tab.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 text-sky-300 hover:bg-slate-700"
-                    >
-                      {t.openExternalBtn}
-                    </a>
                   </div>
                 </div>
               ) : (
@@ -3684,18 +5017,35 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                   className={`space-y-4 ${effectiveReaderDir === 'rtl' ? 'text-right' : 'text-left'}`}
                 >
                   {isTranslatingReader && (
-                    <div className="px-3 py-1.5 rounded-lg bg-sky-950/60 border border-sky-800/50 text-sky-200 text-xs flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <div className="px-3 py-1.5 rounded-lg bg-[#2563EB]/15 border border-[#2563EB]/30 text-xs flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
                       <span>{t.translatingReader}</span>
                     </div>
                   )}
-                  <h1 className="font-bold text-slate-100 leading-tight" style={{ fontSize: `${fontSize * 1.4}px` }}>
+                  <h1 className="font-bold leading-tight" style={{ fontSize: `${fontSize * 1.4}px` }}>
                     {translatedReader?.title || readerData?.title || tab.title}
                   </h1>
-                  <p className="text-xs font-mono text-slate-400 break-all" dir="ltr">
+                  <p className={`text-xs font-mono break-all ${isAppLight ? 'text-[#475569]' : 'text-[#94A3B8]'}`} dir="ltr">
                     {tab.url}
                   </p>
-                  <div className="space-y-4 text-slate-200 leading-loose" style={{ fontSize: `${fontSize}px` }}>
+                  {readerData?.images && readerData.images.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {readerData.images.slice(0, 6).map((imgUrl, idx) => (
+                        <img
+                          key={imgUrl}
+                          src={imgUrl}
+                          alt={`${readerData.title || tab.title} ${idx + 1}`}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className={`w-full rounded-xl object-cover border ${
+                            isAppLight ? 'border-[#E2E8F0] bg-[#F8FAFC]' : 'border-[#334155] bg-[#1E293B]'
+                          } ${idx === 0 ? 'sm:col-span-2 max-h-80' : 'h-44'}`}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  <div className="space-y-4 leading-loose" style={{ fontSize: `${fontSize}px` }}>
                     {readerParagraphs.length > 0 ? (
                       readerParagraphs.map((para, i) => (
                         <p key={i} className="whitespace-pre-line">
@@ -3712,10 +5062,19 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
           </div>
         ) : (
           /* Internal App Page (Welcome / Sandbox Info) */
-          <div className="flex-1 overflow-y-auto p-4 md:p-8 select-text">
+          <div
+            onScroll={(e) => handleScrollContainer(tab.id, e)}
+            className={`flex-1 overflow-y-auto p-4 md:p-8 select-text ${
+              isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+            }`}
+          >
             <div className="max-w-3xl mx-auto space-y-5">
-              <div className="flex items-center gap-2 pb-3 border-b border-slate-800/80 text-xs text-slate-400">
-                <span className="flex items-center gap-1 text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/40 text-[11px] font-mono">
+              <div
+                className={`flex items-center gap-2 pb-3 border-b text-xs ${
+                  isAppLight ? 'border-[#E2E8F0] text-[#475569]' : 'border-[#334155] text-[#94A3B8]'
+                }`}
+              >
+                <span className="flex items-center gap-1 text-emerald-600 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30 text-[11px] font-mono">
                   <Lock className="w-3 h-3" />
                   TLS 1.3 / Sandboxed
                 </span>
@@ -3725,33 +5084,37 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
               </div>
 
               <article className="space-y-4">
-                <h1 className="text-xl md:text-2xl font-bold text-slate-100" dir="auto">
+                <h1 className="text-xl md:text-2xl font-bold" dir="auto">
                   {tab.content.title}
                 </h1>
-                <p className="text-sky-400 text-sm" dir="auto">
+                <p className="text-[#2563EB] text-sm font-medium" dir="auto">
                   {tab.content.description}
                 </p>
-                <div className="flex items-center gap-4 text-xs text-slate-400 font-mono">
+                <div className={`flex items-center gap-4 text-xs font-mono ${isAppLight ? 'text-[#475569]' : 'text-[#94A3B8]'}`}>
                   {tab.content.readingTime && (
                     <span className="flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-sky-400" />
+                      <Clock className="w-3.5 h-3.5 text-[#2563EB]" />
                       {tab.content.readingTime}
                     </span>
                   )}
                   {tab.content.author && (
                     <span className="flex items-center gap-1">
-                      <User className="w-3.5 h-3.5 text-indigo-400" />
+                      <User className="w-3.5 h-3.5 text-indigo-500" />
                       {tab.content.author}
                     </span>
                   )}
                 </div>
-                <p className="text-slate-300 leading-loose text-sm" dir="auto">
+                <p className="leading-loose text-sm" dir="auto">
                   {tab.content.body}
                 </p>
 
-                <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-                  <h4 className="font-bold text-sky-300 text-sm flex items-center gap-1.5">
-                    <Globe className="w-4 h-4 text-sky-400" />
+                <div
+                  className={`p-4 rounded-xl border space-y-3 ${
+                    isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0]' : 'bg-[#1E293B] border-[#334155]'
+                  }`}
+                >
+                  <h4 className="font-bold text-[#2563EB] text-sm flex items-center gap-1.5">
+                    <Globe className="w-4 h-4" />
                     <span>{t.openEngineHeading}</span>
                   </h4>
                   <div className="flex flex-wrap gap-2">
@@ -3759,8 +5122,12 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                       <button
                         key={engine.id}
                         type="button"
-                        onClick={() => handleSwitchEngine(tab, engine.buildUrl)}
-                        className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-sky-600 text-slate-200 hover:text-white border border-slate-700 text-xs font-semibold transition"
+                        onClick={() => handleSwitchEngine(tab, engine.buildUrl, engine.id)}
+                        className={`px-3.5 py-2 rounded-xl border text-xs font-semibold transition ${
+                          isAppLight
+                            ? 'bg-white hover:bg-[#2563EB] text-[#0F172A] hover:text-white border-[#CBD5E1]'
+                            : 'bg-[#0F172A] hover:bg-[#2563EB] text-[#F8FAFC] border-[#334155]'
+                        }`}
                       >
                         {engine.label}
                       </button>
@@ -3768,8 +5135,14 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                   </div>
                 </div>
 
-                <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 text-xs text-slate-300 flex items-start gap-2">
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div
+                  className={`p-4 rounded-xl border text-xs flex items-start gap-2 ${
+                    isAppLight
+                      ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A]'
+                      : 'bg-[#1E293B] border-[#334155] text-[#F8FAFC]'
+                  }`}
+                >
+                  <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                   <span>{t.gatewayNotice}</span>
                 </div>
               </article>
@@ -3783,7 +5156,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
   const currentHostForBlacklist = getHostnameSafe(activeTab.url).toLowerCase();
   const handleAddManualBlacklistRule = (e: React.FormEvent) => {
     e.preventDefault();
-    const raw = newBlacklistInput.trim();
+    const raw = (blacklistInputRef.current?.value ?? newBlacklistInput).trim();
     if (!raw) return;
     const isSelector = /^[.#\[]/.test(raw) || raw.includes('>');
     const cleanPattern = !isSelector
@@ -3799,6 +5172,7 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     };
     setAdBlacklist((prev) => [rule, ...prev].slice(0, 200));
     if (!adBlockEnabled) setAdBlockEnabled(true);
+    if (blacklistInputRef.current) blacklistInputRef.current.value = '';
     setNewBlacklistInput('');
   };
 
@@ -3944,17 +5318,21 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
 
           <form onSubmit={handleAddManualBlacklistRule} className="space-y-2">
             <div className="flex items-center gap-1.5">
-              <input
+              <ImeSafeInput
+                inputRef={blacklistInputRef}
                 type="text"
                 value={newBlacklistInput}
-                onChange={(e) => setNewBlacklistInput(e.target.value)}
+                onValueChange={(nextVal) => setNewBlacklistInput(nextVal)}
                 placeholder={
                   effectiveUiLang === 'en'
                     ? 'Enter ad domain (e.g. trafficstars.com) or CSS selector...'
                     : 'أدخل نطاق الإعلان (مثل trafficstars.com) أو محدّد عنصر...'
                 }
                 dir="auto"
-                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500"
+                lang="ar"
+                autoComplete="off"
+                autoCorrect="off"
+                className="bidi-safe flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 caret-rose-400 placeholder-slate-500 outline-none focus:border-rose-500"
               />
               <button
                 type="submit"
@@ -4142,12 +5520,21 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
     const primaryBasis = splitRatio === 65 ? 'flex-[65]' : splitRatio === 35 ? 'flex-[35]' : 'flex-1';
     const secondaryBasis = splitRatio === 65 ? 'flex-[35]' : splitRatio === 35 ? 'flex-[65]' : 'flex-1';
     return (
-      <div className="flex-1 flex flex-col h-full min-h-0 overflow-hidden bg-[#090d16]" dir={uiDir}>
+      <div
+        className={`flex-1 flex flex-col h-full min-h-0 overflow-hidden ${
+          isAppLight ? 'bg-[#FFFFFF] text-[#0F172A]' : 'bg-[#0F172A] text-[#F8FAFC]'
+        }`}
+        dir={uiDir}
+      >
         {blacklistModal}
         {popupModal}
         {/* Ultra-Slim Responsive Split View Control Strip */}
-        <div className="h-6 px-2 bg-[#0b1120] border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 text-[10px]">
-          <div className="flex items-center gap-1.5 text-sky-300 font-bold min-w-0">
+        <div
+          className={`h-6 px-2 border-b flex items-center justify-between gap-2 shrink-0 text-[10px] ${
+            isAppLight ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A]' : 'bg-[#0F172A] border-[#334155] text-[#F8FAFC]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 text-[#2563EB] font-bold min-w-0">
             <Columns className="w-3 h-3 shrink-0" />
             <span className="truncate">{effectiveUiLang === 'en' ? 'Split View' : 'العرض المنقسم'}</span>
           </div>
@@ -4159,8 +5546,10 @@ export const WebCanvas: React.FC<WebCanvasProps> = ({
                 onClick={() => setSplitRatio(r)}
                 className={`px-1.5 py-0.5 rounded font-mono transition ${
                   splitRatio === r
-                    ? 'bg-sky-600 text-white'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    ? 'bg-[#2563EB] text-white'
+                    : isAppLight
+                    ? 'bg-white border border-[#CBD5E1] text-[#0F172A] hover:bg-[#F1F5F9]'
+                    : 'bg-[#1E293B] text-[#F8FAFC] hover:bg-[#334155]'
                 }`}
               >
                 {r}/{100 - r}
